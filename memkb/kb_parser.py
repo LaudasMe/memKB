@@ -1,1 +1,458 @@
-"""Restricted frontmatter parsing and pure knowledge classification rules."""
+"""Parse the supported Frontmatter syntax and classify notes without filesystem IO."""
+
+import re
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timezone
+from pathlib import PurePosixPath
+from typing import Dict, Iterable, Optional, Tuple, Union
+
+INBOX = "00-inbox"
+FORMAL_DIRECTORIES = {
+    "10-research": "research",
+    "20-decisions": "decision",
+    "30-playbooks": "playbook",
+    "40-concepts": "concept",
+}
+KNOWLEDGE_DIRECTORIES = (INBOX, *FORMAL_DIRECTORIES)
+VISIBLE_STATUSES = ("verified", "unmarked_formal")
+_STATUS_LABELS = {
+    "verified": "已验证",
+    "unmarked_formal": "状态未填写",
+    "draft": "草稿-未审核",
+    "deprecated": "已废弃",
+    "invalid": "状态异常",
+}
+_FORMAT_ERROR = "格式错误"
+_REQUIRED = ("id", "title", "type", "status", "tags", "updated_at", "summary")
+_SCALAR_FIELDS = ("id", "title", "type", "status", "updated_at", "summary", "supersedes")
+_KEY = re.compile(r"[\w][\w .-]*")
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"")
+_ESCAPE = re.compile(r"\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|.)")
+_YAML_ESCAPES = {
+    "0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f",
+    "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85",
+    "_": "\xa0", "L": "\u2028", "P": "\u2029",
+}
+_LIST_ITEM = re.compile(r"( *)-(?:[ \t]+(.*)|$)")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+Scalar = Union[str, bool, None]
+Value = Union[Scalar, Tuple[Scalar, ...]]
+
+
+@dataclass(frozen=True)
+class Frontmatter:
+    fields: Dict[str, Value]
+    body: str
+    parse_error: Optional[str] = None
+
+
+def _decode_escape(match: re.Match) -> str:
+    escape = match[0][1:]
+    if len(escape) == 1:
+        if escape in _YAML_ESCAPES:
+            return _YAML_ESCAPES[escape]
+    else:
+        codepoint = int(escape[1:], 16)
+        if codepoint <= 0x10FFFF and not 0xD800 <= codepoint <= 0xDFFF:
+            return chr(codepoint)
+    raise ValueError("invalid double-quoted escape")
+
+
+def _quoted(text: str) -> Tuple[str, str]:
+    match = _QUOTED.match(text)
+    if match is None:
+        raise ValueError("unterminated quoted scalar")
+    inner = match[0][1:-1]
+    value = inner.replace("''", "'") if text.startswith("'") else _ESCAPE.sub(_decode_escape, inner)
+    return value, text[match.end():]
+
+
+def _end_of_value(tail: str) -> None:
+    if tail.strip() and not (tail[0].isspace() and tail.lstrip().startswith("#")):
+        raise ValueError("unexpected text after value")
+
+
+def _without_comment(text: str) -> str:
+    return re.split(r"(?:^|[ \t]+)#", text, maxsplit=1)[0].rstrip()
+
+
+def _plain(text: str) -> Scalar:
+    if not text:
+        return None
+    if (
+        text[0] in "&*!{[}]|>%@`'\""
+        or re.match(r"^[-?:](?:\s|$)|^,", text)
+        or re.search(r":(?:\s|$)", text)
+    ):
+        raise ValueError("unsupported scalar syntax")
+    lowered = text.lower()
+    if lowered in ("true", "false"):
+        return lowered == "true"
+    return None if lowered in ("null", "~") else text
+
+
+def _scalar(text: str) -> Scalar:
+    if text.startswith(("'", '"')):
+        value, tail = _quoted(text)
+        _end_of_value(tail)
+        return value
+    return _plain(_without_comment(text))
+
+
+def _flow_list(text: str) -> Tuple[Scalar, ...]:
+    values = []
+    remaining = text[1:].lstrip()
+    while not remaining.startswith("]"):
+        if remaining.startswith(("'", '"')):
+            value, tail = _quoted(remaining)
+            remaining = tail.lstrip()
+        else:
+            match = re.match(r"[^,\[\]{}]+", remaining)
+            if match is None or _without_comment(match[0]) != match[0].rstrip():
+                raise ValueError("expected a scalar list item")
+            value = _plain(match[0].rstrip())
+            remaining = remaining[match.end():]
+        values.append(value)
+        if remaining.startswith("]"):
+            break
+        if not remaining.startswith(","):
+            raise ValueError("expected ',' or ']' in flow list")
+        remaining = remaining[1:].lstrip()
+    _end_of_value(remaining[1:])
+    return tuple(values)
+
+
+def _block_list(lines: list, index: int) -> Tuple[Tuple[Scalar, ...], int]:
+    values = []
+    indentation = None
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        item = _LIST_ITEM.fullmatch(line)
+        if item is None:
+            break
+        if indentation is None:
+            indentation = item[1]
+        if item[1] != indentation or not item[2] or item[2].startswith("#"):
+            raise ValueError("invalid list item or indentation")
+        values.append(_scalar(item[2]))
+        index += 1
+    return tuple(values), index
+
+
+def _block_scalar(lines: list, index: int, marker: str) -> Tuple[str, int]:
+    content = []
+    indentation = None
+    while index < len(lines):
+        line = lines[index]
+        spaces = len(line) - len(line.lstrip(" "))
+        if line.strip():
+            if not spaces:
+                break
+            if indentation is None:
+                if any(len(blank) > spaces for blank in content):
+                    raise ValueError("leading blank line exceeds block scalar indentation")
+                indentation = spaces
+            if spaces < indentation:
+                if line.lstrip().startswith("#"):
+                    break
+                raise ValueError("inconsistent block scalar indentation")
+        content.append(line)
+        index += 1
+
+    if indentation is None:
+        return "", index
+    content = [line[indentation:] for line in content]
+    while content and not content[-1]:
+        content.pop()
+    if marker.startswith("|"):
+        value = "\n".join(content)
+    else:
+        # Ordinary line breaks fold into spaces. Blank lines and more-indented
+        # text keep their paragraph and indentation boundaries.
+        pieces = []
+        previous = None
+        for pos, line in enumerate(content):
+            if not line:
+                continue
+            if previous is None:
+                pieces.append("\n" * pos)
+            else:
+                breaks = pos - previous
+                if content[previous][0].isspace() or line[0].isspace():
+                    pieces.append("\n" * breaks)
+                else:
+                    pieces.append(" " if breaks == 1 else "\n" * (breaks - 1))
+            pieces.append(line)
+            previous = pos
+        value = "".join(pieces)
+    if value and not marker.endswith("-"):
+        value += "\n"
+    return value, index
+
+
+def _mapping_entry(line: str) -> Tuple[str, str]:
+    if line.startswith(("'", '"')):
+        key, tail = _quoted(line)
+        space, separator, value = tail.partition(":")
+        valid_key = not space.strip() and bool(key)
+    else:
+        key, separator, value = line.partition(":")
+        key = key.rstrip()
+        valid_key = _KEY.fullmatch(key) is not None
+    if valid_key and separator and (not value or value[0].isspace()):
+        return key, value.lstrip()
+    raise ValueError("expected an unindented mapping entry")
+
+
+def parse_frontmatter(text: str) -> Frontmatter:
+    """Read a top-level YAML mapping at the start of a Markdown document."""
+    pieces = re.split(r"(\r\n|\r|\n)", text)
+    lines = pieces[::2]
+    if lines[0].rstrip(" \t") != "---":
+        return Frontmatter({}, text)
+    end = next(
+        (i for i in range(1, len(lines)) if lines[i].rstrip(" \t") in ("---", "...")),
+        None,
+    )
+    if end is None:
+        return Frontmatter({}, text, "line 1: closing Frontmatter delimiter is missing")
+
+    fields = {}
+    body = "".join(pieces[(end + 1) * 2:])
+    yaml_lines = lines[1:end]
+    for line_number, line in enumerate(yaml_lines, 2):
+        if _CONTROL.search(line):
+            return Frontmatter({}, body, f"line {line_number}: invalid control character")
+    index = 0
+    while index < len(yaml_lines):
+        line = yaml_lines[index]
+        line_number = index + 2
+        index += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        try:
+            key, value = _mapping_entry(line)
+            if key in fields:
+                raise ValueError(f"duplicate key {key!r}")
+            if value.startswith("["):
+                fields[key] = _flow_list(value)
+            elif value.startswith(("|", ">")):
+                marker = _without_comment(value)
+                if marker not in ("|", "|-", ">", ">-"):
+                    raise ValueError("unsupported block scalar indicator")
+                fields[key], index = _block_scalar(yaml_lines, index, marker)
+            else:
+                scalar = _scalar(value)
+                if scalar is not None:
+                    fields[key] = scalar
+                elif not value or value.startswith("#"):
+                    items, index = _block_list(yaml_lines, index)
+                    fields[key] = items or None
+                else:
+                    # A literal null token is nonempty and is not a valid status.
+                    fields[key] = _without_comment(value) if key == "status" else None
+        except ValueError as error:
+            return Frontmatter({}, body, f"line {line_number}: {error}")
+    return Frontmatter(fields, body)
+
+
+@dataclass(frozen=True)
+class Note:
+    rel_path: str
+    doc_id: Optional[str]
+    title: str
+    doc_type: Optional[str]
+    raw_type: Value
+    raw_status: Value
+    effective_status: str
+    status_label: str
+    default_visible: bool
+    tags: Tuple[str, ...]
+    updated_at: str
+    summary: str
+    sources: Tuple[str, ...]
+    supersedes: str
+    body_text: str
+    missing_fields: Tuple[str, ...]
+    invalid_fields: Tuple[str, ...]
+    anomalies: Tuple[str, ...]
+    parse_error: Optional[str] = None
+    has_duplicate_id: bool = False
+
+    @property
+    def labels(self) -> Tuple[str, ...]:
+        return (self.status_label, _FORMAT_ERROR) if self.parse_error else (self.status_label,)
+
+
+def _string(value: Value) -> str:
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def _string_list(value: Value) -> Tuple[str, ...]:
+    if isinstance(value, tuple) and all(isinstance(item, str) and item.strip() for item in value):
+        return value
+    return ()
+
+
+def _missing(value: Value, *, list_field: bool = False) -> bool:
+    return value is None or value == "" or (list_field and value == ())
+
+
+def _valid_date(value: str) -> bool:
+    try:
+        if len(value) == 10:
+            date.fromisoformat(value)
+        else:
+            datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return True
+
+
+def _summarize(body: str) -> str:
+    paragraph = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line or re.match(r"^#{1,6}(?:\s|$)", line):
+            if paragraph:
+                break
+            continue
+        paragraph.append(line)
+    return " ".join(paragraph)[:200]
+
+
+def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
+    path = PurePosixPath(rel_path)
+    directory = path.parts[0] if len(path.parts) > 1 else ""
+    fields = parsed.fields
+    raw_type, raw_status = fields.get("type"), fields.get("status")
+    doc_type = FORMAL_DIRECTORIES.get(directory)
+    anomalies = []
+    invalid_fields = []
+    missing_fields = ()
+    if directory not in KNOWLEDGE_DIRECTORIES:
+        status = "ignored"
+    elif parsed.parse_error:
+        anomalies.append("YAML_PARSE_ERROR")
+        status = "draft" if directory == INBOX else "invalid"
+    else:
+        missing_fields = tuple(
+            key for key in _REQUIRED if _missing(fields.get(key), list_field=key == "tags")
+        )
+        for key in _SCALAR_FIELDS:
+            if not _missing(fields.get(key)) and not _string(fields[key]):
+                invalid_fields.append(key)
+        for key in ("tags", "sources"):
+            if not _missing(fields.get(key), list_field=True) and not _string_list(fields[key]):
+                invalid_fields.append(key)
+        scope = _string(fields.get("scope"))
+        legacy_scope = scope.strip().lower().startswith("project:")
+        if legacy_scope:
+            anomalies.append("LEGACY_PROJECT_SCOPE")
+        if not _missing(raw_status) and raw_status not in ("draft", "verified", "deprecated"):
+            anomalies.append("INVALID_STATUS")
+            if "status" not in invalid_fields:
+                invalid_fields.append("status")
+        if directory == INBOX:
+            status = "draft"
+            if raw_type in FORMAL_DIRECTORIES.values():
+                doc_type = raw_type
+            elif not _missing(raw_type) and "type" not in invalid_fields:
+                invalid_fields.append("type")
+        elif legacy_scope or "INVALID_STATUS" in anomalies:
+            status = "invalid"
+        else:
+            status = raw_status if raw_status else "unmarked_formal"
+        if doc_type and directory != INBOX and not _missing(raw_type) and raw_type != doc_type:
+            anomalies.append("TYPE_DIR_MISMATCH")
+
+    updated_at = _string(fields.get("updated_at"))
+    if updated_at and not _valid_date(updated_at):
+        if status != "ignored":
+            invalid_fields.append("updated_at")
+        updated_at = ""
+    if invalid_fields:
+        anomalies.append("INVALID_METADATA")
+    if not updated_at:
+        updated_at = datetime.fromtimestamp(mtime_ns // 1_000_000_000, tz=timezone.utc).date().isoformat()
+
+    return Note(
+        rel_path=rel_path,
+        doc_id=_string(fields.get("id")) or None,
+        title=_string(fields.get("title")) or path.stem,
+        doc_type=doc_type,
+        raw_type=raw_type,
+        raw_status=raw_status,
+        effective_status=status,
+        status_label=_STATUS_LABELS.get(status, ""),
+        default_visible=status in VISIBLE_STATUSES,
+        tags=_string_list(fields.get("tags")),
+        updated_at=updated_at,
+        summary=_string(fields.get("summary")) or _summarize(parsed.body),
+        sources=_string_list(fields.get("sources")),
+        supersedes=_string(fields.get("supersedes")),
+        body_text=parsed.body,
+        missing_fields=missing_fields,
+        invalid_fields=tuple(invalid_fields),
+        anomalies=tuple(anomalies),
+        parse_error=parsed.parse_error,
+    )
+
+
+def inspect_relationships(notes: Iterable[Note]) -> Tuple[Note, ...]:
+    """Diagnose duplicate IDs and supersedes links without altering input notes."""
+    notes = tuple(notes)
+    by_id = defaultdict(list)
+    for i, note in enumerate(notes):
+        if note.doc_id:
+            by_id[note.doc_id].append(i)
+
+    relationship_codes = [list() for note in notes]
+    links = {}
+    for i, note in enumerate(notes):
+        codes = relationship_codes[i]
+        if note.doc_id and len(by_id[note.doc_id]) > 1:
+            codes.append("DUPLICATE_ID")
+        if not note.supersedes:
+            continue
+        targets = by_id.get(note.supersedes, [])
+        if not targets:
+            codes.append("SUPERSEDES_MISSING")
+        elif note.doc_id == note.supersedes:
+            codes.append("SUPERSEDES_SELF")
+        else:
+            if len(targets) == 1:
+                links[i] = targets[0]
+            else:
+                codes.append("SUPERSEDES_AMBIGUOUS")
+            if any(notes[target].default_visible for target in targets):
+                codes.append("SUPERSEDES_TARGET_STILL_ACTIVE")
+
+    visited = set()
+    for start in links:
+        positions = {}
+        tail = start
+        while tail in links and tail not in visited and tail not in positions:
+            positions[tail] = len(positions)
+            tail = links[tail]
+        if tail in positions:
+            for member in tuple(positions)[positions[tail]:]:
+                relationship_codes[member].append("SUPERSEDES_CYCLE")
+        visited.update(positions)
+
+    result = []
+    for note, codes in zip(notes, relationship_codes):
+        base_codes = tuple(
+            code for code in note.anomalies
+            if code != "DUPLICATE_ID" and not code.startswith("SUPERSEDES_")
+        )
+        anomalies = base_codes + tuple(codes)
+        duplicate = "DUPLICATE_ID" in codes
+        if anomalies != note.anomalies or duplicate != note.has_duplicate_id:
+            note = replace(note, anomalies=anomalies, has_duplicate_id=duplicate)
+        result.append(note)
+    return tuple(result)
