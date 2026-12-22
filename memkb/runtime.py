@@ -1,12 +1,12 @@
 """Resolve workspace paths and protect shared filesystem operations."""
 
+import errno
 import fcntl
 import json
 import os
 import stat
 import sys
-import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -209,22 +209,36 @@ def lock_directory(path: Path) -> Iterator[int]:
 
 
 def atomic_create_text(root: Path, name: str, contents: str) -> None:
-    """Atomically publish a new direct child file without replacing an existing one."""
-    resolve_child_path(root, name)
-    path = root / name
-    stream = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=root, prefix=f".{name}.", delete=False
-    )
-    temporary = Path(stream.name)
-    try:
-        with stream:
+    """Atomically publish a relative file using directory descriptors anchored at root."""
+    path = Path(name)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a relative file path: {name}")
+    resolve_child_path(root, path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        try:
+            parent = os.open(root, flags)
+            stack.callback(os.close, parent)
+            for part in path.parts[:-1]:
+                parent = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise MemKBError(
+                    "PATH_BOUNDARY_VIOLATION", f"Expected a real directory for: {root / path}"
+                ) from error
+            raise
+
+        temporary = f".{path.name}.{uuid4().hex}"
+        descriptor = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent
+        )
+        stack.callback(os.unlink, temporary, dir_fd=parent)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
-        resolve_child_path(root, name)
-        os.link(temporary, path)
-    finally:
-        temporary.unlink()
+        os.link(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
 
 
 def publish_workspace_config(paths: RuntimePaths) -> WorkspaceConfig:

@@ -22,6 +22,17 @@ from .runtime import (
 )
 
 _VAULT_IGNORE = ".DS_Store\n.obsidian/workspace.json\n.obsidian/workspace-mobile.json\n"
+_KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
+_TEMPLATE_DIRECTORY = "_templates"
+_VAULT_ASSETS = (
+    "INDEX.md",
+    "治理看板.base",
+    f"{_TEMPLATE_DIRECTORY}/research.md",
+    f"{_TEMPLATE_DIRECTORY}/decision.md",
+    f"{_TEMPLATE_DIRECTORY}/playbook.md",
+    f"{_TEMPLATE_DIRECTORY}/concept.md",
+)
+_VAULT_MARKERS = tuple(f"{directory}/.gitkeep" for directory in _KNOWLEDGE_DIRECTORIES)
 
 
 def _read_git_marker(vault: Path, path: Path) -> bytes:
@@ -63,11 +74,54 @@ def _existing_git(vault: Path) -> bool:
 
 
 def _preflight(paths: RuntimePaths) -> None:
-    check_directory(paths.vault_root)
-    ignore_mode = existing_path_mode(paths.vault_root, ".gitignore")
-    if ignore_mode is not None and not stat.S_ISREG(ignore_mode):
-        raise MemKBError("PATH_BOUNDARY_VIOLATION", "Vault .gitignore must be a regular file")
-    _existing_git(paths.vault_root)
+    vault = paths.vault_root
+    check_directory(vault)
+    for directory in (*_KNOWLEDGE_DIRECTORIES, _TEMPLATE_DIRECTORY):
+        _check_vault_directory(vault / directory)
+    for name in (".gitignore", *_VAULT_MARKERS, *_VAULT_ASSETS):
+        _vault_file_exists(vault, name)
+    _existing_git(vault)
+
+
+def _check_vault_directory(path: Path) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(mode):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real Vault directory: {path}")
+
+
+def _vault_file_exists(vault: Path, name: str) -> bool:
+    mode = existing_path_mode(vault, name)
+    if mode is not None and not stat.S_ISREG(mode):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a regular file: {vault / name}")
+    return mode is not None
+
+
+def _init_vault_files(vault: Path) -> None:
+    for directory in (*_KNOWLEDGE_DIRECTORIES, _TEMPLATE_DIRECTORY):
+        path = vault / directory
+        path.mkdir(exist_ok=True)
+        _check_vault_directory(path)
+
+    assets_root = Path(__file__).resolve().parents[1] / "assets/vault"
+    for name in (".gitignore", *_VAULT_MARKERS, *_VAULT_ASSETS):
+        if _vault_file_exists(vault, name):
+            continue
+        relative = Path(name)
+        if name == ".gitignore":
+            contents = _VAULT_IGNORE
+        elif relative.name == ".gitkeep":
+            contents = ""
+        else:
+            contents = (assets_root / relative).read_text(encoding="utf-8")
+        try:
+            atomic_create_text(vault, name, contents)
+        except FileExistsError:
+            # A concurrent writer may have supplied the asset after our check.
+            if not _vault_file_exists(vault, name):
+                raise
 
 
 def _init_git(vault: Path) -> None:
@@ -115,11 +169,7 @@ def init_workspace() -> WorkspaceConfig:
             _preflight(paths)
             paths.vault_root.mkdir(parents=True, exist_ok=True)
             _init_git(paths.vault_root)
-            if existing_path_mode(paths.vault_root, ".gitignore") is None:
-                try:
-                    atomic_create_text(paths.vault_root, ".gitignore", _VAULT_IGNORE)
-                except FileExistsError:
-                    _preflight(paths)
+            _init_vault_files(paths.vault_root)
             return paths.config if paths.config is not None else publish_workspace_config(paths)
     except (OSError, UnicodeError) as error:
         raise MemKBError("INIT_FAILED", f"Workspace initialization failed: {error}") from error

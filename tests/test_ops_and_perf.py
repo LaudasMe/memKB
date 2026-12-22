@@ -1,4 +1,4 @@
-"""Story 1.1 operations and the foundations of AT-15 path isolation."""
+"""Workspace initialization, Vault assets and the foundations of AT-15 isolation."""
 
 import json
 import os
@@ -15,6 +15,51 @@ from uuid import UUID
 
 from helpers import REPO, isolated_workspace, snapshot_paths
 from memkb import ops, runtime
+
+
+KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
+NOTE_TYPES = ("research", "decision", "playbook", "concept")
+REQUIRED_PROPERTIES = ("id", "title", "type", "status", "tags", "updated_at", "summary")
+VAULT_ASSETS = ("INDEX.md", "治理看板.base", *(f"_templates/{kind}.md" for kind in NOTE_TYPES))
+
+
+class VaultAssetTests(unittest.TestCase):
+    def test_templates_have_blank_ids_and_matching_draft_metadata(self):
+        for kind in NOTE_TYPES:
+            with self.subTest(kind=kind):
+                template = (REPO / f"assets/vault/_templates/{kind}.md").read_text(encoding="utf-8")
+                first_line, metadata, body = template.split("---\n", 2)
+                properties = dict(line.split(": ", 1) for line in metadata.splitlines())
+                self.assertEqual("", first_line)
+                self.assertEqual(set(REQUIRED_PROPERTIES), set(properties))
+                self.assertEqual('""', properties["id"])
+                self.assertEqual("draft", properties["status"])
+                self.assertEqual(kind, properties["type"])
+                self.assertIn("# {{title}}", body)
+
+    def test_base_declares_markdown_only_and_the_three_view_contracts(self):
+        base = (REPO / "assets/vault/治理看板.base").read_text(encoding="utf-8")
+        header, drafts, missing, archived = base.split("  - type: table\n")
+        self.assertIn("""filters: 'file.ext == "md"'""", header)
+        self.assertIn("name: 待审草稿", drafts)
+        self.assertIn("name: 缺元数据待整理", missing)
+        self.assertIn("name: 已废弃归档", archived)
+        for view in (drafts, missing, archived):
+            for directory in KNOWLEDGE_DIRECTORIES[1:]:
+                self.assertIn(f'file.inFolder("{directory}")', view)
+            self.assertNotIn("_templates", view)
+        self.assertIn('file.inFolder("00-inbox")', drafts)
+        self.assertIn('note.status == "draft"', drafts)
+        self.assertIn("sort:\n      - property: note.updated_at\n        direction: DESC", drafts)
+        self.assertNotIn("00-inbox", missing)
+        self.assertIn('note.status != "deprecated"', missing)
+        for field in REQUIRED_PROPERTIES:
+            self.assertIn(
+                f'if(note.{field}.isType("boolean"), "boolean", note.{field}).isEmpty()', missing
+            )
+            self.assertIn(f"      - note.{field}\n", missing)
+        self.assertNotIn("00-inbox", archived)
+        self.assertIn('note.status == "deprecated"', archived)
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -46,6 +91,7 @@ class WorkspaceTests(unittest.TestCase):
             patch("pathlib.Path.mkdir") as mkdir,
             patch("sqlite3.connect") as connect,
             patch("subprocess.run") as run,
+            patch("memkb.ops.atomic_create_text") as create,
             patch("memkb.ops.publish_workspace_config") as publish,
         ):
             with self.assertRaises(runtime.MemKBError) as raised:
@@ -54,6 +100,7 @@ class WorkspaceTests(unittest.TestCase):
             mkdir.assert_not_called()
             connect.assert_not_called()
             run.assert_not_called()
+            create.assert_not_called()
             publish.assert_not_called()
         result = fixture.init(env=dict(os.environ))
         self.assertNotEqual(0, result.returncode)
@@ -63,6 +110,20 @@ class WorkspaceTests(unittest.TestCase):
 
     def read_config(self):
         return json.loads((self.fixture.state / "config.json").read_text(encoding="utf-8"))
+
+    def assert_vault_skeleton(self):
+        vault = self.fixture.vault
+        self.assertEqual(
+            {".git", ".gitignore", "_templates", "INDEX.md", "治理看板.base", *KNOWLEDGE_DIRECTORIES},
+            {child.name for child in vault.iterdir()},
+        )
+        for directory in KNOWLEDGE_DIRECTORIES:
+            self.assertEqual([".gitkeep"], [path.name for path in (vault / directory).iterdir()])
+            self.assertEqual(b"", (vault / directory / ".gitkeep").read_bytes())
+        self.assertEqual({f"{kind}.md" for kind in NOTE_TYPES},
+                         {path.name for path in (vault / "_templates").iterdir()})
+        for name in VAULT_ASSETS:
+            self.assertEqual((REPO / "assets/vault" / name).read_bytes(), (vault / name).read_bytes())
 
     def test_state_and_vault_precedence_and_legacy_variable(self):
         fixture = self.fixture
@@ -303,9 +364,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(".obsidian/workspace.json", ignored.read_text(encoding="utf-8"))
         commits = fixture.git("rev-list", "--all")
         self.assertEqual((0, ""), (commits.returncode, commits.stdout), commits.stderr)
-        self.assertEqual(
-            {".git", ".gitignore"}, {child.name for child in fixture.vault.iterdir()}
-        )
+        self.assert_vault_skeleton()
 
         ignored.write_text("private.md\n", encoding="utf-8")
         note = fixture.vault / "owner.md"
@@ -327,6 +386,155 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.assertEqual(before, snapshot_paths(fixture.root))
         self.assertEqual(config, self.read_config())
+
+    def test_soft_link_also_delivers_the_full_skeleton_on_first_init(self):
+        self.assert_cli_success(self.fixture.init())
+        self.assert_vault_skeleton()
+        commits = self.fixture.git("rev-list", "--all")
+        self.assertEqual((0, ""), (commits.returncode, commits.stdout), commits.stderr)
+
+    def test_existing_story_1_1_layout_only_gets_missing_files(self):
+        fixture = self.fixture
+        fixture.state.mkdir()
+        fixture.vault.mkdir()
+        self.assertEqual(0, fixture.git("init", "--quiet", "--template=").returncode)
+        runtime.publish_workspace_config(runtime.resolve_runtime_paths())
+        preserved = [fixture.state / "config.json", fixture.vault / ".git"]
+        for name in (".gitignore", "INDEX.md", "治理看板.base", "_templates/research.md",
+                     "00-inbox/.gitkeep", "20-decisions/owner.md"):
+            path = fixture.vault / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f"用户内容 {name}", encoding="utf-8")
+            preserved.append(path)
+        for args in (("add", "."), ("commit", "-m", "Original Vault history")):
+            finished = fixture.git(*args)
+            self.assertEqual(0, finished.returncode, finished.stderr)
+        before = snapshot_paths(*preserved)
+        self.assert_cli_success(fixture.init())
+        self.assertEqual(before, snapshot_paths(*preserved))
+        for name in ("_templates/decision.md", "_templates/playbook.md", "_templates/concept.md"):
+            self.assertEqual((REPO / "assets/vault" / name).read_bytes(),
+                             (fixture.vault / name).read_bytes())
+        for name in KNOWLEDGE_DIRECTORIES[1:]:
+            self.assertEqual(b"", (fixture.vault / name / ".gitkeep").read_bytes())
+
+        delivered = fixture.vault / "_templates/decision.md"
+        original = delivered.read_bytes()
+        delivered.unlink()
+        self.assert_cli_success(fixture.init())
+        self.assertEqual(original, delivered.read_bytes())
+        self.assertEqual(before, snapshot_paths(*preserved))
+
+        before = snapshot_paths(fixture.root)
+        self.assert_cli_success(fixture.init())
+        self.assertEqual(before, snapshot_paths(fixture.root))
+
+    def test_vault_scaffold_escapes_are_rejected_before_any_write(self):
+        fixture = self.fixture
+        fixture.vault.mkdir()
+        outside = fixture.root / "outside"
+        outside.mkdir()
+        external_file = outside / "external.md"
+        external_file.write_text("preserve external content", encoding="utf-8")
+        targets = (
+            *((directory, outside) for directory in (*KNOWLEDGE_DIRECTORIES, "_templates")),
+            *((f"{directory}/.gitkeep", external_file) for directory in KNOWLEDGE_DIRECTORIES),
+            *((asset, outside / "missing") for asset in VAULT_ASSETS),
+        )
+        for name, destination in targets:
+            with self.subTest(name=name):
+                target = fixture.vault / name
+                target.parent.mkdir(exist_ok=True)
+                target.symlink_to(destination)
+                self.assert_rejected("PATH_BOUNDARY_VIOLATION")
+                target.unlink()
+
+    def test_vault_scaffold_bad_file_types_are_rejected_before_any_write(self):
+        vault = self.fixture.vault
+        vault.mkdir()
+        (vault / "_templates").write_text("not a directory", encoding="utf-8")
+        self.assert_rejected("PATH_BOUNDARY_VIOLATION")
+        (vault / "_templates").unlink()
+        (vault / "治理看板.base").mkdir()
+        self.assert_rejected("PATH_BOUNDARY_VIOLATION")
+
+    def test_vault_scaffold_refuses_managed_directory_aliases_inside_vault(self):
+        fixture = self.fixture
+        fixture.vault.mkdir()
+        self.assertEqual(0, fixture.git("init", "--quiet", "--template=").returncode)
+        (fixture.vault / "10-research").mkdir()
+        for name, target in (("00-inbox", "10-research"), ("_templates", ".git")):
+            with self.subTest(name=name):
+                path = fixture.vault / name
+                path.symlink_to(fixture.vault / target)
+                self.assert_rejected("PATH_BOUNDARY_VIOLATION")
+                path.unlink()
+
+    def test_vault_scaffold_is_rechecked_after_lock(self):
+        fixture = self.fixture
+        fixture.state.mkdir()
+        fixture.vault.mkdir()
+        outside = fixture.root / "outside.md"
+        outside.write_text("external", encoding="utf-8")
+        expected = {}
+
+        @contextmanager
+        def change_vault_after_lock(path):
+            with runtime.lock_directory(path) as descriptor:
+                (fixture.vault / "治理看板.base").symlink_to(outside)
+                expected.update(snapshot_paths(fixture.root))
+                yield descriptor
+
+        with patch("memkb.ops.lock_directory", change_vault_after_lock):
+            with self.assertRaises(runtime.MemKBError) as raised:
+                ops.init_workspace()
+        self.assertEqual("PATH_BOUNDARY_VIOLATION", raised.exception.code)
+        self.assertEqual(expected, snapshot_paths(fixture.root))
+
+    def test_failed_template_publication_can_be_retried(self):
+        fixture = self.fixture
+        real_link = os.link
+
+        def fail_one_template(source, destination, **options):
+            if destination == "decision.md":
+                raise OSError("fixture publication failure")
+            return real_link(source, destination, **options)
+
+        with patch("memkb.runtime.os.link", side_effect=fail_one_template):
+            with self.assertRaises(runtime.MemKBError) as raised:
+                ops.init_workspace()
+        self.assertEqual("INIT_FAILED", raised.exception.code)
+        self.assertFalse((fixture.state / "config.json").exists())
+        templates = fixture.vault / "_templates"
+        self.assertEqual(["research.md"], [path.name for path in templates.iterdir()])
+        before = snapshot_paths(templates / "research.md", fixture.vault / ".git")
+        self.assert_cli_success(fixture.init())
+        self.assert_vault_skeleton()
+        self.assertEqual(before, snapshot_paths(templates / "research.md", fixture.vault / ".git"))
+
+    def test_template_parent_replaced_after_preflight_cannot_redirect_writes(self):
+        fixture = self.fixture
+        self.assert_cli_success(fixture.init())
+        templates = fixture.vault / "_templates"
+        (templates / "research.md").unlink()
+        outside = fixture.root / "outside"
+        outside.mkdir()
+        (outside / "user.md").write_text("external", encoding="utf-8")
+        expected = {}
+        real_open = os.open
+
+        def replace_before_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == "_templates" and dir_fd is not None:
+                templates.rename(fixture.vault / "original-templates")
+                templates.symlink_to(outside)
+                expected.update(snapshot_paths(fixture.root))
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with patch("memkb.runtime.os.open", side_effect=replace_before_open):
+            with self.assertRaises(runtime.MemKBError) as raised:
+                ops.init_workspace()
+        self.assertEqual("PATH_BOUNDARY_VIOLATION", raised.exception.code)
+        self.assertEqual(expected, snapshot_paths(fixture.root))
 
     def test_git_initialization_ignores_external_git_settings_and_template(self):
         fixture = self.fixture
@@ -374,10 +582,10 @@ class WorkspaceTests(unittest.TestCase):
 
         real_link = os.link
 
-        def fail_config(source, destination):
-            if destination.name == "config.json":
+        def fail_config(source, destination, **options):
+            if destination == "config.json":
                 raise OSError("fixture publication failure")
-            return real_link(source, destination)
+            return real_link(source, destination, **options)
 
         with patch("memkb.runtime.os.link", side_effect=fail_config):
             with self.assertRaises(runtime.MemKBError) as raised:
