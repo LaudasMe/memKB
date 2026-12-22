@@ -1,1 +1,532 @@
-"""MCP protocol and CLI consistency acceptance tests (AT-13)."""
+"""Real isolated MCP and CLI acceptance tests (AT-13 and AT-16)."""
+
+import json
+import os
+import select
+import sqlite3
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+
+from helpers import REPO, isolated_workspace, snapshot_paths
+
+LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MODERN = "2026-07-28"
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CLIENT_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_KEY = "io.modelcontextprotocol/serverInfo"
+TOOLS = {
+    "pref_read", "pref_upsert_direct", "pref_revoke", "candidate_append", "candidate_list",
+    "candidate_adjudicate", "kb_map", "kb_search", "kb_read", "kb_write_draft",
+}
+DRAFT = {
+    "request_id": "draft-1", "title": "Synthetic test note", "doc_type": "concept",
+    "summary": "Synthetic summary", "body_md": "## Trial\nSynthetic example",
+    "tags": ["sample", "test"], "source_note": "Synthetic test fixture",
+}
+DIRECT = {
+    "request_id": "pref-1", "statement": "Prefer synthetic examples", "source_client": "cli",
+    "source_quote": "Please use synthetic examples",
+}
+_NO_FTS = """
+import sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+real_connect = sqlite3.connect
+class ConnectionWithoutFTS(sqlite3.Connection):
+    def execute(self, sql, parameters=()):
+        if sql.lstrip().upper().startswith('CREATE VIRTUAL TABLE') and 'fts5(' in sql.lower():
+            raise sqlite3.OperationalError('no such module: fts5')
+        return super().execute(sql, parameters)
+def connect(*args, **kwargs):
+    return real_connect(*args, factory=ConnectionWithoutFTS, **kwargs)
+sqlite3.connect = connect
+from memkb.cli import main
+raise SystemExit(main(['mcp']))
+"""
+
+
+def request(request_id, method, params=None, *, version=None):
+    message = {"jsonrpc": "2.0", "method": method}
+    if request_id is not None:
+        message["id"] = request_id
+    if params is not None or version is not None:
+        message["params"] = {**(params or {})}
+    if version is not None:
+        message["params"]["_meta"] = {VERSION_KEY: version, CLIENT_KEY: {}}
+    return message
+
+
+def initialize(version):
+    return request("init", "initialize", {
+        "protocolVersion": version, "capabilities": {},
+        "clientInfo": {"name": "isolated-test", "version": "1"},
+    })
+
+
+def call(request_id, name, arguments=None, *, version=MODERN):
+    params = {"name": name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    return request(request_id, "tools/call", params, version=version)
+
+
+def wire(message):
+    return message if isinstance(message, bytes) else json.dumps(message).encode("utf-8") + b"\n"
+
+
+class MCPAcceptance(unittest.TestCase):
+    def setUp(self):
+        isolated = isolated_workspace()
+        self.workspace = isolated.__enter__()
+        self.addCleanup(isolated.__exit__, None, None, None)
+        self.entry = str(self.workspace.entry)
+        self.external_before = snapshot_paths(*self.workspace.external_paths)
+        self.addCleanup(self.assert_external_paths_unchanged)
+
+    def assert_external_paths_unchanged(self):
+        self.assertEqual(self.external_before, snapshot_paths(*self.workspace.external_paths))
+
+    def init_workspace(self):
+        result = self.workspace.init()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Vault ready:", result.stdout)
+
+    def exchange(self, *messages, command=None, success=True):
+        completed = subprocess.run(
+            command or [self.entry, "mcp"], input=b"".join(map(wire, messages)),
+            capture_output=True, cwd=self.workspace.working_directory, env=self.workspace.env, timeout=25,
+        )
+        if not success:
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertEqual(completed.stdout, b"")
+            return completed.stderr.decode("utf-8")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, b"")
+        return [json.loads(line) for line in completed.stdout.splitlines()]
+
+    def payload(self, response, error=None):
+        self.assertIn("result", response, response)
+        result = response["result"]
+        payload = json.loads(result["content"][0]["text"])
+        self.assertIs(result["isError"], error is not None, response)
+        if "structuredContent" in result:
+            self.assertEqual(payload, result["structuredContent"])
+        if error is not None:
+            self.assertEqual(payload["code"], error)
+        return payload
+
+    def send_request(self, process, message):
+        process.stdin.write(wire(message))
+        process.stdin.flush()
+        self.assertTrue(select.select([process.stdout], [], [], 10)[0], "Timed out waiting for an MCP response")
+        return json.loads(process.stdout.readline())
+
+    def cli(self, domain, command, **arguments):
+        args = [self.entry, domain, command]
+        for name, value in arguments.items():
+            flag = "--" + name.replace("_", "-")
+            if type(value) is bool:
+                args.append(flag if value else "--no-" + flag[2:])
+            else:
+                args.append(flag)
+                args.extend(value if isinstance(value, list) else [str(value)])
+        completed = self.workspace.run(args)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        return json.loads(completed.stdout)
+
+    def test_four_legacy_handshakes(self):
+        for version in LEGACY:
+            with self.subTest(version=version):
+                ping, before, handshake, waiting, listed, read = self.exchange(
+                    request("ping", "ping"), request("before", "tools/list"), initialize(version),
+                    call("waiting", "pref_read", version=None), request(None, "notifications/initialized"),
+                    request("listed", "tools/list"), call("read", "pref_read", version=None),
+                )
+                self.assertEqual(ping["result"], {})
+                self.assertEqual(before["error"]["code"], -32602)
+                self.assertEqual(waiting["error"]["code"], -32602)
+                self.assertEqual(handshake["result"]["protocolVersion"], version)
+                self.assertIn("tools", handshake["result"]["capabilities"])
+                self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, TOOLS)
+                for result in (handshake["result"], listed["result"]):
+                    self.assertNotIn("ttlMs", result)
+                    self.assertNotIn("cacheScope", result)
+                self.assertNotIn("resultType", read["result"])
+                self.assertEqual("structuredContent" in read["result"], version in LEGACY[:2])
+                self.assertEqual(self.payload(read)["preferences"], [])
+        for version in ("2099-01-01", MODERN):
+            with self.subTest(fallback=version):
+                handshake, = self.exchange(initialize(version))
+                self.assertEqual(handshake["result"]["protocolVersion"], LEGACY[0])
+
+    def test_modern_direct_calls_discovery_and_negotiation(self):
+        direct, discovered, listed, missing, missing_capabilities, malformed_capabilities, unsupported, unknown = self.exchange(
+            call(0, "pref_read"), request("discovery", "server/discover", version=MODERN),
+            request("tools", "tools/list", version=MODERN), request("missing", "server/discover"),
+            request("missing-capabilities", "tools/list", {"_meta": {VERSION_KEY: MODERN}}),
+            request("malformed-capabilities", "tools/list", {"_meta": {VERSION_KEY: MODERN, CLIENT_KEY: []}}),
+            request("unsupported", "server/discover", version="2099-01-01"),
+            request("unknown", "no/such/method", version=MODERN),
+        )
+        self.assertEqual(direct["id"], 0)
+        self.assertEqual(self.payload(direct)["preferences"], [])
+        for response in (direct, discovered, listed):
+            self.assertEqual(response["result"]["resultType"], "complete")
+            self.assertEqual(response["result"]["_meta"][SERVER_KEY]["name"], "memkb")
+        for response in (discovered, listed):
+            self.assertEqual(response["result"]["ttlMs"], 0)
+            self.assertEqual(response["result"]["cacheScope"], "private")
+        self.assertEqual(discovered["result"]["supportedVersions"], [MODERN, *LEGACY])
+        self.assertIn("tools", discovered["result"]["capabilities"])
+        tool_list = listed["result"]["tools"]
+        self.assertEqual(len(tool_list), 10)
+        self.assertEqual({tool["name"] for tool in tool_list}, TOOLS)
+        schemas = {tool["name"]: tool["inputSchema"] for tool in tool_list}
+        self.assertTrue(all(schema["additionalProperties"] is False for schema in schemas.values()))
+        self.assertEqual(schemas["pref_read"]["properties"]["render_markdown"]["type"], "boolean")
+        self.assertEqual(schemas["pref_upsert_direct"]["properties"]["source_quote"]["type"], ["string", "null"])
+        self.assertEqual(schemas["kb_read"]["required"], ["target"])
+        self.assertEqual(schemas["kb_search"]["properties"]["limit"]["maximum"], 50)
+        for response in (missing, missing_capabilities, malformed_capabilities):
+            self.assertEqual(response["error"]["code"], -32602)
+        self.assertEqual(unsupported["error"]["code"], -32022)
+        self.assertEqual(unsupported["error"]["data"], {"requested": "2099-01-01", "supported": [MODERN, *LEGACY]})
+        self.assertEqual(unknown["error"]["code"], -32601)
+        self.assertTrue((self.workspace.state / "preferences.sqlite").is_file())
+        self.assertFalse(self.workspace.vault.exists())
+
+    def test_argument_errors_and_business_conflict(self):
+        invalid = (
+            ("pref_read", {"render_markdown": "false"}),
+            ("pref_read", {"render_markdown": 1}),
+            ("pref_read", {"include_revoked_matches_for": [1]}),
+            ("pref_read", {"unknown": True}),
+            ("pref_read", {"scope": None}),
+            ("kb_read", {"target": "sample", "paths": {}}),
+            ("kb_search", {}),
+            ("kb_search", {"query": "sample", "limit": True}),
+            ("kb_search", {"query": "sample", "limit": 51}),
+            ("kb_map", {"max_recent_per_type": 0}),
+            ("kb_write_draft", {**DRAFT, "tags": []}),
+            ("kb_write_draft", {**DRAFT, "doc_type": "unknown"}),
+            ("kb_write_draft", {**DRAFT, "source_note": "", "sources": []}),
+            ("pref_upsert_direct", {**DIRECT, "source_quote": ""}),
+            ("candidate_adjudicate", {"request_id": "no-note", "candidate_id": "sample",
+                                      "expected_version": 1, "decision": "ACCEPT", "resolved_by_client": "cli"}),
+        )
+        self.init_workspace()
+        replies = self.exchange(
+            *(call(index, name, arguments) for index, (name, arguments) in enumerate(invalid)),
+            call("scope", "pref_read", {"scope": "PROJECT:sample"}),
+            call("create", "pref_upsert_direct", DIRECT),
+            call("duplicate", "pref_upsert_direct", {**DIRECT, "request_id": "duplicate"}),
+            call("unknown", "kb_delete"),
+        )
+        self.assertEqual([reply["id"] for reply in replies[:len(invalid)]], list(range(len(invalid))))
+        for response in replies[:len(invalid)]:
+            self.payload(response, "INVALID_ARGUMENT")
+        scope, create, duplicate, unknown = replies[len(invalid):]
+        self.payload(scope, "UNSUPPORTED_SCOPE")
+        pref_id = self.payload(create)["pref_id"]
+        self.assertEqual(self.payload(duplicate, "DUPLICATE_ACTIVE_PREFERENCE")["details"], {"pref_id": pref_id})
+        self.assertEqual(unknown["error"]["code"], -32602)
+        cli_conflict = self.workspace.run([
+            self.entry, "pref", "upsert", "--request-id", "duplicate", "--statement", DIRECT["statement"],
+            "--source-client", "cli", "--source-quote", DIRECT["source_quote"],
+        ])
+        self.assertEqual(cli_conflict.returncode, 1)
+        self.assertEqual(cli_conflict.stdout, "")
+        self.assertIn("DUPLICATE_ACTIVE_PREFERENCE", cli_conflict.stderr)
+        self.assertIn(pref_id, cli_conflict.stderr)
+        cli_invalid = self.workspace.run([self.entry, "kb", "search", "--limit", "true"])
+        self.assertNotEqual(cli_invalid.returncode, 0)
+        self.assertIn("INVALID_ARGUMENT", cli_invalid.stderr)
+        cli_missing = self.workspace.run([self.entry, "kb", "search"])
+        self.assertNotEqual(cli_missing.returncode, 0)
+        self.assertIn("Required parameter missing: query", cli_missing.stderr)
+
+    def test_tool_wrapper_errors_are_protocol_errors(self):
+        array, null, invalid_field, omitted = self.exchange(
+            call("array", "pref_read", []),
+            request("null", "tools/call", {"name": "pref_read", "arguments": None}, version=MODERN),
+            call("field", "pref_read", {"render_markdown": None}),
+            call("omitted", "pref_read"),
+        )
+        for response in (array, null):
+            self.assertEqual(response["error"]["code"], -32602)
+            self.assertNotIn("result", response)
+        self.payload(invalid_field, "INVALID_ARGUMENT")
+        self.assertEqual(self.payload(omitted)["preferences"], [])
+
+    def test_linked_confirmation_accepts_null_quote_like_cli_omission(self):
+        original = self.cli("pref", "upsert", **DIRECT)
+        candidate = self.cli("candidate", "append", request_id="linked-candidate", source_client="cli",
+                             proposed_statement="Prefer short synthetic examples", evidence_summary="Synthetic evidence",
+                             related_pref_id=original["pref_id"])
+        revision = {
+            "request_id": "linked-revision", "statement": "Prefer short synthetic examples", "source_client": "cli",
+            "pref_id": original["pref_id"], "expected_version": original["version"],
+            "source_candidate_id": candidate["candidate_id"], "expected_candidate_version": candidate["version"],
+            "confirmation_note": "I confirm the candidate wording",
+        }
+        direct = {"request_id": "missing-quote", "statement": "Prefer test values", "source_client": "cli"}
+        linked, missing, explicit_null = self.exchange(
+            call("linked", "pref_upsert_direct", {**revision, "source_quote": None}),
+            call("missing", "pref_upsert_direct", direct),
+            call("direct-null", "pref_upsert_direct", {**direct, "source_quote": None}),
+        )
+        saved = self.payload(linked)
+        self.assertIsNone(saved["source_quote"])
+        self.assertEqual(saved["candidate_status"], "MERGED_INTO_EXISTING")
+        self.assertEqual(self.cli("pref", "upsert", **revision), saved)
+        self.payload(missing, "INVALID_ARGUMENT")
+        self.payload(explicit_null, "INVALID_ARGUMENT")
+
+    def test_cli_json_file_transports_a_body_larger_than_arg_max(self):
+        self.init_workspace()
+        arg_max = os.sysconf("SC_ARG_MAX")
+        paragraph = "Synthetic large Markdown content.\n\n"
+        body = paragraph * (arg_max // len(paragraph) + 1)
+        self.assertGreater(len(body.encode("utf-8")), arg_max)
+        arguments = {**DRAFT, "body_md": body}
+        argument_file = self.workspace.root / "draft-arguments.json"
+        argument_file.write_text(json.dumps(arguments), encoding="utf-8")
+        saved = self.cli("kb", "write-draft", arguments_json=argument_file)
+        self.assertTrue(saved["saved"])
+        self.assertLess(len(json.dumps(saved).encode("utf-8")), 4096)
+        note = self.workspace.vault / saved["rel_path"]
+        self.assertEqual(note.read_text(encoding="utf-8").split("\n---\n", 1)[1], body)
+        replay, = self.exchange(wire(call("large-replay", "kb_write_draft", arguments)))
+        self.assertEqual(self.payload(replay), saved)
+        self.assertEqual(list(note.parent.glob("*.md")), [note])
+
+    def test_cli_json_rejects_bad_payloads_and_mixed_flags(self):
+        missing = self.workspace.root / "missing.json"
+        args = [self.entry, "pref", "read", "--arguments-json"]
+        completed = self.workspace.run([*args, str(missing)])
+        self.assertIn("INVALID_ARGUMENT", completed.stderr)
+        self.assertNotEqual(completed.returncode, 0)
+        for data, flags, diagnostic in (
+            (b"{broken", [], "Cannot read JSON arguments"),
+            (b"null", [], "must be an object"),
+            (b"[]", [], "must be an object"),
+            (b" " * (4 * 1024 * 1024 + 1), [], "exceed the 4 MiB limit"),
+            (b"{}", ["--no-render-markdown"], "cannot be combined"),
+            (b'{"render_markdown":"false"}', [], "must have type boolean"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                result = subprocess.run(
+                    [*args, "-", *flags], input=data, capture_output=True,
+                    cwd=self.workspace.working_directory, env=self.workspace.env, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"INVALID_ARGUMENT", result.stderr)
+                self.assertIn(diagnostic.encode("utf-8"), result.stderr)
+        result = subprocess.run(
+            [*args, "-"], input=b'{"render_markdown":true}', capture_output=True,
+            cwd=self.workspace.working_directory, env=self.workspace.env, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), self.cli("pref", "read", render_markdown=True))
+
+    def test_utf8_frame_limit_and_resynchronization(self):
+        maximum = 4 * 1024 * 1024
+        ping = wire(request("exact", "ping", version=MODERN)).rstrip(b"\n")
+        exact = ping + b" " * (maximum - len(ping))
+        marker = wire(request("hidden-tail", "ping", version=MODERN)).rstrip(b"\n")
+        large_unicode = b'"' + ("界".encode("utf-8") * (maximum // 3)) + b'"'
+        replies = self.exchange(
+            exact + b"\r\n", exact + b" \n", large_unicode + b"\n",
+            b" " * (maximum + 10) + marker + b"\n", b"\xff\n", b'{"jsonrpc": "2.0", "id": true, "method": "ping"}\n',
+            request("survived", "ping", version=MODERN),
+        )
+        self.assertEqual([reply["id"] for reply in replies], ["exact", None, None, None, None, None, "survived"])
+        self.assertEqual(replies[0]["result"]["resultType"], "complete")
+        self.assertEqual([reply["error"]["code"] for reply in replies[1:-1]], [-32700] * 4 + [-32600])
+        self.assertEqual(replies[-1]["result"]["resultType"], "complete")
+
+    def test_cli_and_mcp_share_all_ten_operations(self):
+        self.init_workspace()
+        direct = self.cli("pref", "upsert", **DIRECT)
+        created_candidate = self.cli("candidate", "append", request_id="candidate-1", source_client="cli",
+                                     proposed_statement="Prefer synthetic notes", evidence_summary="Synthetic evidence")
+        candidate_args = dict(request_id="resolve-1", candidate_id=created_candidate["candidate_id"],
+                              expected_version=created_candidate["version"], decision="ACCEPT",
+                              resolved_by_client="cli", user_confirmation_note="I confirm this preference")
+        revoke_args = dict(request_id="revoke-1", pref_id=direct["pref_id"], expected_version=direct["version"],
+                           source_client="cli", reason="Synthetic revocation")
+        draft = self.cli("kb", "write-draft", **DRAFT)
+        read_args = {"target": draft["note_id"], "allow_draft": True, "section": "Trial"}
+        search_args = {"query": "Synthetic", "include_drafts": True, "tags": ["sample", "test"]}
+        candidate_list_args = {"limit": 1}
+        expected = {
+            "upsert": direct,
+            "list": self.cli("candidate", "list", **candidate_list_args),
+            "map": self.cli("kb", "map", include_drafts=True),
+            "write": draft,
+            "search": self.cli("kb", "search", **search_args),
+            "read-note": self.cli("kb", "read", **read_args),
+        }
+        replies = self.exchange(
+            call("upsert", "pref_upsert_direct", DIRECT),
+            call("list", "candidate_list", candidate_list_args),
+            call("adjudicate", "candidate_adjudicate", candidate_args),
+            call("append", "candidate_append", {"request_id": "candidate-2", "source_client": "cli",
+                 "proposed_statement": "Prefer plain test labels", "evidence_summary": "Synthetic evidence"}),
+            call("revoke", "pref_revoke", revoke_args),
+            call("read", "pref_read", {"render_markdown": True, "include_revoked_matches_for": [DIRECT["statement"]]}),
+            call("map", "kb_map", {"include_drafts": True}), call("write", "kb_write_draft", DRAFT),
+            call("search", "kb_search", search_args), call("read-note", "kb_read", read_args),
+        )
+        payloads = {reply["id"]: self.payload(reply) for reply in replies}
+        for identifier, value in expected.items():
+            self.assertEqual(payloads[identifier], value, identifier)
+        self.assertEqual(self.cli("candidate", "adjudicate", **candidate_args), payloads["adjudicate"])
+        self.assertEqual(self.cli("candidate", "append", request_id="candidate-2", source_client="cli",
+                                  proposed_statement="Prefer plain test labels", evidence_summary="Synthetic evidence"),
+                         payloads["append"])
+        self.assertEqual(self.cli("pref", "revoke", **revoke_args), {**payloads["revoke"], "code": "ALREADY_APPLIED"})
+        self.assertEqual(self.cli("pref", "read", render_markdown=True, include_revoked_matches_for=[DIRECT["statement"]]),
+                         payloads["read"])
+        module = self.workspace.run([sys.executable, "-B", "-m", "memkb", "pref", "read", "--no-render-markdown"], cwd=REPO)
+        self.assertEqual(module.returncode, 0, module.stderr)
+        self.assertEqual(json.loads(module.stdout), self.cli("pref", "read"))
+        self.assertEqual(len(list((self.workspace.vault / "00-inbox").glob("*.md"))), 1)
+
+    def test_missing_vault_fault_isolation(self):
+        self.assert_fault_isolation("VAULT_UNAVAILABLE", move_vault=True)
+
+    def test_corrupt_index_fault_isolation(self):
+        self.init_workspace()
+        index = self.workspace.state / "kb-index.sqlite"
+        index.write_bytes(b"Corrupt synthetic index")
+        self.assert_fault_isolation("KB_DEGRADED", initialized=True)
+        self.assertEqual(index.read_bytes(), b"Corrupt synthetic index")
+
+    def test_missing_fts5_fault_isolation(self):
+        self.assert_fault_isolation("KB_DEGRADED", command=[sys.executable, "-I", "-B", "-c", _NO_FTS, str(REPO)])
+
+    def assert_fault_isolation(self, expected_error, *, initialized=False, move_vault=False, command=None):
+        if not initialized:
+            self.init_workspace()
+        if move_vault:
+            self.workspace.vault.rename(self.workspace.root / "offline-vault")
+        written = self.cli("pref", "upsert", **DIRECT)
+        base_args = (self.entry, "pref", "read")
+        candidate = self.cli("candidate", "append", request_id="existing-candidate", source_client="cli",
+                             proposed_statement="Prefer sample source labels", evidence_summary="Synthetic evidence")
+        answers = self.exchange(
+            call("read", "pref_read"),
+            call("upsert", "pref_upsert_direct", {**DIRECT, "request_id": "pref-2", "statement": "Prefer plain text"}),
+            call("append", "candidate_append", {"request_id": "append", "source_client": "cli",
+                 "proposed_statement": "Prefer sample dates", "evidence_summary": "Synthetic evidence"}),
+            call("list", "candidate_list"),
+            call("adjudicate", "candidate_adjudicate", {"request_id": "accept", "candidate_id": candidate["candidate_id"],
+                 "expected_version": candidate["version"], "decision": "ACCEPT", "resolved_by_client": "cli",
+                 "user_confirmation_note": "Please save that preference"}),
+            call("revoke", "pref_revoke", {"request_id": "revoke", "pref_id": written["pref_id"],
+                 "expected_version": written["version"], "source_client": "cli"}),
+            call("write", "kb_write_draft", DRAFT), call("map", "kb_map"),
+            call("search", "kb_search", {"query": "Synthetic"}), call("note", "kb_read", {"target": "sample"}),
+            call("after", "pref_read"), command=command,
+        )
+        read, upsert, append, listed, adjudicate, revoke, *knowledge, after = answers
+        self.assertEqual(self.payload(read)["preferences"][0]["pref_id"], written["pref_id"])
+        upserted_id = self.payload(upsert)["pref_id"]
+        appended_id = self.payload(append)["candidate_id"]
+        self.assertIn(appended_id, {item["candidate_id"] for item in self.payload(listed)["items"]})
+        self.assertEqual(self.payload(adjudicate)["status"], "ACCEPTED")
+        self.assertEqual(self.payload(revoke)["status"], "REVOKED")
+        for answer in knowledge:
+            self.payload(answer, expected_error)
+        self.assertIn(upserted_id, {pref["pref_id"] for pref in self.payload(after)["preferences"]})
+        self.assertNotIn(written["pref_id"], {pref["pref_id"] for pref in self.payload(after)["preferences"]})
+        stored = self.workspace.run(base_args)
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        self.assertEqual(json.loads(stored.stdout), self.payload(after))
+
+    def test_running_server_rechecks_vault_and_replays_existing_draft(self):
+        self.init_workspace()
+        with subprocess.Popen(
+            [self.entry, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=self.workspace.working_directory, env=self.workspace.env,
+        ) as process:
+            try:
+                # Wait for a complete response before changing the live workspace.
+                saved = self.payload(self.send_request(process, call("saved", "kb_write_draft", DRAFT)))
+                self.assertTrue(saved["saved"])
+                self.workspace.vault.rename(self.workspace.root / "offline-vault")
+                output, errors = process.communicate(input=b"".join(map(wire, (
+                    call("existing", "kb_write_draft", DRAFT),
+                    call("new", "kb_write_draft", {**DRAFT, "request_id": "draft-2"}),
+                    call("read", "pref_read"),
+                ))), timeout=15)
+                self.assertEqual(process.returncode, 0, errors)
+                self.assertEqual(errors, b"")
+                existing, new, read = map(json.loads, output.splitlines())
+                self.assertEqual(self.payload(existing), saved)
+                self.payload(new, "VAULT_UNAVAILABLE")
+                self.assertEqual(self.payload(read)["preferences"], [])
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_invalid_preference_database_refuses_startup(self):
+        self.init_workspace()
+        database = self.workspace.state / "preferences.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE unrelated (data TEXT)")
+        self.assertIn("PREFERENCE_UNAVAILABLE", self.exchange(request("ping", "ping"), success=False))
+        database.write_bytes(b"Corrupt preference database fixture")
+        self.assertIn("PREFERENCE_UNAVAILABLE", self.exchange(request("ping", "ping"), success=False))
+        self.assertEqual(database.read_bytes(), b"Corrupt preference database fixture")
+
+    def test_preference_store_trigger_refuses_startup(self):
+        existing = self.cli("pref", "upsert", **DIRECT)
+        database = self.workspace.state / "preferences.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("""
+                CREATE TRIGGER fixture_failure BEFORE INSERT ON shared_preferences
+                BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END
+            """)
+            self.assertEqual(connection.execute("PRAGMA quick_check").fetchone(), ("ok",))
+        stderr = self.exchange(request("ping", "ping"), success=False)
+        self.assertIn("PREFERENCE_UNAVAILABLE", stderr)
+        self.assertIn("unexpected trigger", stderr)
+        self.assertEqual(self.cli("pref", "read")["preferences"][0]["pref_id"], existing["pref_id"])
+        with closing(sqlite3.connect(database)) as connection:
+            trigger = connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchone()
+            self.assertEqual(trigger, ("fixture_failure",))
+
+    def test_invalid_persisted_timestamp_keeps_server_running(self):
+        candidate = self.cli("candidate", "append", request_id="candidate-time", source_client="cli",
+                             proposed_statement="Prefer date examples", evidence_summary="Synthetic evidence")
+        database = self.workspace.state / "preferences.sqlite"
+        with subprocess.Popen(
+            [self.entry, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=self.workspace.working_directory, env=self.workspace.env,
+        ) as process:
+            try:
+                before = self.payload(self.send_request(process, call("before", "pref_read")))
+                self.assertEqual(before["pending_candidate_count"], 1)
+                for label, timestamp in (("malformed", "text"), ("timezone-missing", "2026-01-01T12:00:00")):
+                    with closing(sqlite3.connect(database)) as connection:
+                        connection.execute("UPDATE preference_candidates SET created_at = ? WHERE candidate_id = ?",
+                                           (timestamp, candidate["candidate_id"]))
+                        connection.commit()
+                    response = self.send_request(process, call(label, "pref_read"))
+                    self.payload(response, "PREFERENCE_UNAVAILABLE")
+                response = self.send_request(process, request("still-running", "ping", version=MODERN))
+                self.assertEqual(response["result"]["resultType"], "complete")
+                self.assertEqual(process.communicate(timeout=10), (b"", b""))
+                self.assertEqual(process.returncode, 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+if __name__ == "__main__":
+    unittest.main()

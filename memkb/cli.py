@@ -1,23 +1,96 @@
 """Parse memKB commands and route them to their implementations."""
 
 import argparse
+import json
 import sys
+from contextlib import nullcontext
 from typing import Optional, Sequence
 
-from . import ops
+from . import contracts, ops
 from .runtime import MemKBError
+
+_MAX_ARGUMENT_BYTES = 4 * 1024 * 1024
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        super().error(f"INVALID_ARGUMENT: {message}")
+
+
+def _add_business_commands(commands):
+    for domain in ("pref", "candidate", "kb"):
+        group = commands.add_parser(domain, help=f"run a {domain} tool")
+        subcommands = group.add_subparsers(required=True)
+        for tool in contracts.TOOLS.values():
+            if tool.domain != domain:
+                continue
+            command = subcommands.add_parser(
+                tool.command, help=tool.description, description=tool.description,
+            )
+            command.set_defaults(tool=tool.name)
+            command.add_argument(
+                "--arguments-json", metavar="FILE", default=argparse.SUPPRESS,
+                help="read one UTF-8 JSON object (up to 4 MiB) from a file or '-' for stdin",
+            )
+            for name, schema in tool.parameters.items():
+                options = {"default": argparse.SUPPRESS, "help": schema["description"]}
+                if name in tool.required:
+                    options["help"] += " Required."
+                kind = schema["type"]
+                if kind == "integer":
+                    options["type"] = int
+                elif kind == "boolean":
+                    options["action"] = argparse.BooleanOptionalAction
+                elif kind == "array":
+                    options.update(action="extend", nargs="*")
+                command.add_argument("--" + name.replace("_", "-"), **options)
+
+
+def _read_arguments(source):
+    try:
+        with (nullcontext(sys.stdin.buffer) if source == "-" else open(source, "rb")) as stream:
+            raw = stream.read(_MAX_ARGUMENT_BYTES + 1)
+        if len(raw) > _MAX_ARGUMENT_BYTES:
+            raise MemKBError("INVALID_ARGUMENT", "JSON arguments exceed the 4 MiB limit")
+        arguments = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as error:
+        raise MemKBError("INVALID_ARGUMENT", f"Cannot read JSON arguments: {error}") from error
+    if not isinstance(arguments, dict):
+        raise MemKBError("INVALID_ARGUMENT", "JSON arguments must be an object")
+    return arguments
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="memkb")
+    parser = _ArgumentParser(prog="memkb")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="initialize the local state and Vault")
-    parser.parse_args(argv)
+    commands.add_parser("mcp", help="serve the MCP stdio interface")
+    _add_business_commands(commands)
+    arguments = vars(parser.parse_args(argv))
+    command = arguments.pop("command")
+    if command == "mcp":
+        from . import mcp_server
+
+        return mcp_server.serve()
 
     try:
-        config = ops.init_workspace()
+        if command == "init":
+            config = ops.init_workspace()
+            print(f"Vault ready: {config.vault_path} ({config.vault_id})")
+        else:
+            tool = arguments.pop("tool")
+            source = arguments.pop("arguments_json", None)
+            if source is not None:
+                if arguments:
+                    raise MemKBError("INVALID_ARGUMENT", "--arguments-json cannot be combined with tool flags")
+                arguments = _read_arguments(source)
+            print(json.dumps(contracts.dispatch(tool, arguments)))
     except MemKBError as error:
         print(f"{error.code}: {error}", file=sys.stderr)
+        if error.details:
+            print(json.dumps(error.details), file=sys.stderr)
         return 1
-    print(f"Vault ready: {config.vault_path} ({config.vault_id})")
     return 0

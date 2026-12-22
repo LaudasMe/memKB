@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import stat
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from string import ascii_lowercase, ascii_uppercase
@@ -238,6 +238,38 @@ def initialize_preferences():
             initialize_schema(connection, view_seed=seed)
 
 
+def check_preferences():
+    """Create a missing store and verify the existing preference schema and write access."""
+    paths = resolve_runtime_paths()
+    if existing_path_mode(paths.state_root, DATABASE) is None:
+        initialize_preferences()
+    # Generate the startup check from the same schema as a new workspace.
+    objects_sql = "SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+    columns_sql = """
+        SELECT m.name, p.name, p.type, p."notnull", p.pk
+        FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS p
+        WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+    """
+    with closing(sqlite3.connect(":memory:")) as expected:
+        initialize_schema(expected)
+        required_objects = set(expected.execute(objects_sql))
+        required_columns = set(expected.execute(columns_sql))
+    required_tables = {name for kind, name, _ in required_objects if kind == "table"}
+    with db.write_connection(paths.state_root, DATABASE, create=False) as connection:
+        with db.write_transaction(connection):
+            if [row[0] for row in connection.execute("PRAGMA quick_check")] != ["ok"]:
+                raise sqlite3.DatabaseError("Preference database failed its integrity check")
+            if (
+                not required_objects.issubset(map(tuple, connection.execute(objects_sql)))
+                or not required_columns.issubset(map(tuple, connection.execute(columns_sql)))
+                or connection.execute(_VIEW_META_SQL, (VIEW_NAME,)).fetchone() is None
+            ):
+                raise sqlite3.DatabaseError("Preference database has an incomplete schema")
+            for row in connection.execute("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger'"):
+                if row[0].lower() in required_tables:
+                    raise sqlite3.DatabaseError("Preference database contains an unexpected trigger")
+
+
 def _active_preferences(connection):
     return [dict(row) for row in connection.execute(_ACTIVE_PREFERENCES_SQL)]
 
@@ -275,7 +307,12 @@ def _view_seed(paths):
 
 
 def _parse_timestamp(timestamp):
-    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if not isinstance(timestamp, str):
+        raise ValueError("Expected a timestamp string")
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone")
+    return parsed
 
 
 def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_for=None):
@@ -321,11 +358,12 @@ def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_
         up_to_date = False
     total_pending = pending["total_pending"]
     oldest_pending = pending["oldest_pending"]
+    try:
+        oldest_age = None if oldest_pending is None else _parse_timestamp(_now()) - _parse_timestamp(oldest_pending)
+    except ValueError as error:
+        raise sqlite3.DatabaseError("Invalid creation timestamp in a pending preference candidate") from error
     organizer_hint = None
-    if total_pending >= 3 or (
-        oldest_pending is not None
-        and _parse_timestamp(_now()) - _parse_timestamp(oldest_pending) > timedelta(days=7)
-    ):
+    if total_pending >= 3 or (oldest_age is not None and oldest_age > timedelta(days=7)):
         organizer_hint = f"有 {total_pending} 条待审偏好候选，可以按需整理。"
     result = {
         "preferences": preferences,
