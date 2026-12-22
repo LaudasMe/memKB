@@ -23,9 +23,10 @@ TEMPLATE_VERSION = "1.0.0"
 class MemKBError(Exception):
     """An operational error with a stable code for command entry points."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, **details: object) -> None:
         super().__init__(message)
         self.code = code
+        self.details = details
 
 
 @dataclass(frozen=True)
@@ -167,14 +168,7 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None) -> RuntimePaths:
     state = os.environ.get("MEMKB_ROOT") or "~/.memkb"
     state_root = _real_path(Path(state))
     if state_lock is not None:
-        try:
-            matches_lock = os.path.samestat(state_root.stat(), os.fstat(state_lock))
-        except (FileNotFoundError, NotADirectoryError):
-            matches_lock = False
-        if not matches_lock:
-            raise MemKBError(
-                "PATH_BOUNDARY_VIOLATION", f"State directory changed before initialization: {state_root}"
-            )
+        verify_directory_lock(state_root, state_lock)
     check_directory(state_root)
     config = _load_config(state_root)
 
@@ -198,18 +192,37 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None) -> RuntimePaths:
 
 
 @contextmanager
-def lock_directory(path: Path) -> Iterator[int]:
+def lock_directory(path: Path, *, shared: bool = False) -> Iterator[int]:
     """Lock the directory inode without creating a persistent lock file."""
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield descriptor
     finally:
         os.close(descriptor)
 
 
+def verify_directory_lock(path: Path, descriptor: int) -> None:
+    """Check that subsequent path-based I/O still starts at the locked inode."""
+    try:
+        matches = os.path.samestat(path.lstat(), os.fstat(descriptor))
+    except (FileNotFoundError, NotADirectoryError):
+        matches = False
+    if not matches:
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Directory changed while acquiring lock: {path}")
+
+
 def atomic_create_text(root: Path, name: str, contents: str) -> None:
     """Atomically publish a relative file using directory descriptors anchored at root."""
+    _atomic_publish_text(root, name, contents, replace=False)
+
+
+def atomic_replace_text(root: Path, name: str, contents: str) -> None:
+    """Atomically replace a relative file using directory descriptors anchored at root."""
+    _atomic_publish_text(root, name, contents, replace=True)
+
+
+def _atomic_publish_text(root: Path, name: str, contents: str, *, replace: bool) -> None:
     path = Path(name)
     if path.is_absolute() or not path.parts or ".." in path.parts:
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a relative file path: {name}")
@@ -229,16 +242,24 @@ def atomic_create_text(root: Path, name: str, contents: str) -> None:
                 ) from error
             raise
 
-        temporary = f".{path.name}.{uuid4().hex}"
+        temporary = f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp"
         descriptor = os.open(
             temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent
         )
-        stack.callback(os.unlink, temporary, dir_fd=parent)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(contents)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(contents)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if replace:
+                os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            else:
+                os.link(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError:
+                pass
 
 
 def publish_workspace_config(paths: RuntimePaths) -> WorkspaceConfig:
