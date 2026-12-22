@@ -1,0 +1,239 @@
+"""Resolve workspace paths and protect shared filesystem operations."""
+
+import fcntl
+import json
+import os
+import stat
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator, Optional, Union
+from unicodedata import normalize
+from uuid import UUID, uuid4
+
+from . import SCHEMA_VERSION
+
+PathLike = Union[str, Path]
+TEMPLATE_VERSION = "1.0.0"
+
+
+class MemKBError(Exception):
+    """An operational error with a stable code for command entry points."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class WorkspaceConfig:
+    schema_version: int
+    vault_id: str
+    vault_path: str
+    template_version: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class RuntimePaths:
+    state_root: Path
+    vault_root: Path
+    config: Optional[WorkspaceConfig]
+
+
+def _real_path(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Cannot resolve {path}: {error}") from error
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        # Existing paths can have different spelling on a case-insensitive volume.
+        return first.samefile(second)
+    except OSError:
+        # Missing aliases on the macOS volume cannot be checked by inode.
+        first_name = normalize("NFD", str(first)).casefold()
+        second_name = normalize("NFD", str(second)).casefold()
+        if sys.platform != "darwin" or first_name != second_name:
+            return False
+        for ancestor in first.parents:
+            try:
+                return os.pathconf(ancestor, 11) == 0  # Darwin's _PC_CASE_SENSITIVE
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+        return False
+
+
+def _contains(root: Path, target: Path) -> bool:
+    return any(_same_path(root, parent) for parent in target.parents)
+
+
+def resolve_child_path(root: Path, target: PathLike) -> Path:
+    """Return a physical path strictly below root for subsequent I/O."""
+    root = _real_path(root)
+    resolved = _real_path(root / target)
+    if _same_path(root, resolved) or not _contains(root, resolved):
+        raise MemKBError(
+            "PATH_BOUNDARY_VIOLATION", f"Path {resolved} must be inside {root}"
+        )
+    return resolved
+
+
+def resolve_vault_path(
+    paths: RuntimePaths, target: PathLike, *, within_inbox: bool = False
+) -> Path:
+    """Validate a Vault-relative or absolute target, optionally inside 00-inbox."""
+    resolved = resolve_child_path(paths.vault_root, target)
+    if within_inbox:
+        inbox = resolve_child_path(paths.vault_root, "00-inbox")
+        return resolve_child_path(inbox, resolved)
+    return resolved
+
+
+def check_directory(path: Path) -> None:
+    """Reject existing non-directory components while allowing a missing root."""
+    try:
+        if stat.S_ISDIR(path.stat().st_mode):
+            return
+    except FileNotFoundError:
+        return
+    except NotADirectoryError:
+        pass
+    raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a directory path: {path}")
+
+
+def existing_path_mode(root: Path, name: str) -> Optional[int]:
+    """Validate and inspect a child, returning None when it doesn't exist."""
+    child = resolve_child_path(root, name)
+    try:
+        return child.stat().st_mode
+    except FileNotFoundError:
+        if (root / name).is_symlink():
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Dangling symbolic link: {root / name}")
+        return None
+
+
+def _load_config(state_root: Path) -> Optional[WorkspaceConfig]:
+    mode = existing_path_mode(state_root, "config.json")
+    if mode is None:
+        return None
+    if not stat.S_ISREG(mode):
+        raise MemKBError("INVALID_CONFIG", "config.json must be a regular file")
+
+    path = resolve_child_path(state_root, "config.json")
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+        if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
+            raise ValueError("schema_version must be an integer")
+        version = data["schema_version"]
+        if version > SCHEMA_VERSION:
+            raise MemKBError(
+                "UNSUPPORTED_SCHEMA_VERSION", f"Unsupported config schema version: {version}"
+            )
+        if version != SCHEMA_VERSION:
+            raise ValueError(f"Invalid schema_version: {version}")
+
+        fields = ("vault_path", "vault_id", "template_version", "created_at", "updated_at")
+        if any(not isinstance(data.get(field), str) or not data[field] for field in fields):
+            raise ValueError("Missing or invalid workspace fields")
+        if not Path(data["vault_path"]).is_absolute():
+            raise ValueError("vault_path must be absolute")
+        vault_id = data["vault_id"]
+        if not vault_id.startswith("vault-") or UUID(vault_id[6:]).version != 4:
+            raise ValueError("vault_id must use the vault-<uuid4> format")
+        for field in ("created_at", "updated_at"):
+            value = data[field]
+            timestamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp):
+                raise ValueError(f"{field} must use UTC")
+        return WorkspaceConfig(version, **{field: data[field] for field in fields})
+    except (OSError, ValueError, RecursionError) as error:
+        raise MemKBError("INVALID_CONFIG", f"Cannot use {path}: {error}") from error
+
+
+def resolve_runtime_paths(*, state_lock: Optional[int] = None) -> RuntimePaths:
+    """Read configuration and resolve the two roots without creating files."""
+    state = os.environ.get("MEMKB_ROOT") or "~/.memkb"
+    state_root = _real_path(Path(state))
+    if state_lock is not None:
+        try:
+            matches_lock = os.path.samestat(state_root.stat(), os.fstat(state_lock))
+        except (FileNotFoundError, NotADirectoryError):
+            matches_lock = False
+        if not matches_lock:
+            raise MemKBError(
+                "PATH_BOUNDARY_VIOLATION", f"State directory changed before initialization: {state_root}"
+            )
+    check_directory(state_root)
+    config = _load_config(state_root)
+
+    env_vault = os.environ.get("MEMKB_VAULT")
+    bound_vault = _real_path(Path(config.vault_path)) if config else None
+    selected = _real_path(Path(env_vault)) if env_vault else bound_vault
+    vault_root = selected if selected is not None else _real_path(Path("~/Documents/AgentKB"))
+    if bound_vault is not None and not _same_path(bound_vault, vault_root):
+        raise MemKBError(
+            "CONFIG_CONFLICT", f"State is already bound to {bound_vault}; requested {vault_root}"
+        )
+    if (
+        _same_path(state_root, vault_root)
+        or _contains(state_root, vault_root)
+        or _contains(vault_root, state_root)
+    ):
+        raise MemKBError(
+            "PATH_BOUNDARY_VIOLATION", f"State and Vault roots overlap: {state_root}, {vault_root}"
+        )
+    return RuntimePaths(state_root, vault_root, config)
+
+
+@contextmanager
+def lock_directory(path: Path) -> Iterator[int]:
+    """Lock the directory inode without creating a persistent lock file."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def atomic_create_text(root: Path, name: str, contents: str) -> None:
+    """Atomically publish a new direct child file without replacing an existing one."""
+    resolve_child_path(root, name)
+    path = root / name
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=root, prefix=f".{name}.", delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        resolve_child_path(root, name)
+        os.link(temporary, path)
+    finally:
+        temporary.unlink()
+
+
+def publish_workspace_config(paths: RuntimePaths) -> WorkspaceConfig:
+    """Publish the first Vault binding after initialization succeeds."""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    config = WorkspaceConfig(
+        SCHEMA_VERSION, f"vault-{uuid4()}", str(paths.vault_root), TEMPLATE_VERSION, now, now
+    )
+    atomic_create_text(
+        paths.state_root, "config.json", json.dumps(asdict(config), ensure_ascii=False, indent=2) + "\n"
+    )
+    return config
