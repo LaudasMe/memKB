@@ -1,21 +1,28 @@
 """Workspace initialization, Vault assets and the foundations of AT-15 isolation."""
 
+import io
 import json
 import os
+import re
 import selectors
+import shlex
+import shutil
+import sqlite3
 import subprocess
 import sys
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 from unicodedata import normalize
 from uuid import UUID
 
-from helpers import REPO, isolated_workspace, snapshot_paths
-from memkb import kb_store, ops, runtime
+from helpers import REPO, WorkspaceFixture, isolated_workspace, snapshot_paths
+from memkb import cli as memkb_cli
+from memkb import kb_draft, kb_store, ops, runtime
 
 
 KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
@@ -781,3 +788,409 @@ class SearchPerformanceTests(unittest.TestCase):
                 self.assertLessEqual(cold, 3)
                 self.assertLessEqual(incremental, 0.300)
                 self.assertLessEqual(rebuild, 3)
+
+
+class InstallationTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(TemporaryDirectory(prefix="memkb-install-"))
+        self.fixture = WorkspaceFixture(Path(tmp) / "paths with spaces")
+        stack.enter_context(patch.dict(os.environ, self.fixture.env, clear=True))
+        self.fixture.entry.unlink()
+        self.fixture.skill.unlink()
+
+    def install(self, *arguments, env=None):
+        return self.fixture.run([str(REPO / "scripts/install.sh"), *arguments], env=env)
+
+    def cli(self, *arguments, env=None):
+        command = self.fixture.entry if self.fixture.entry.exists() else REPO / "bin/memkb"
+        result = self.fixture.run([str(command), *arguments], env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return result.stdout
+
+    def config_sections(self):
+        printed = self.cli("print-config")
+        _, command, toml, agy, generic, cordis = re.split(
+            r"(?m)^(?:Codex command|Codex TOML|Antigravity JSON|DeepSeek Harness [^\n]*)\n", printed,
+        )
+        fragments = {
+            "Codex": toml, "Antigravity": agy, "DeepSeek Harness": cordis,
+        }
+        return shlex.split(command), fragments, generic
+
+    def test_at_14_first_install_rerun_print_config_and_three_hosts_are_read_only(self):
+        ws = self.fixture
+        before = snapshot_paths(ws.root, REPO / "memkb")
+        hosts_before = snapshot_paths(*ws.hosts.values())
+        preview = self.install("--dry-run")
+        self.assertEqual(0, preview.returncode, preview.stderr)
+        self.assertIn(f"link    {ws.entry}", preview.stdout)
+        self.assertIn(f"create  {ws.skill}", preview.stdout)
+        self.assertIn(f"create  {ws.state / 'config.json'}", preview.stdout)
+        self.assertEqual(before, snapshot_paths(ws.root, REPO / "memkb"))
+        installed = self.install()
+        self.assertEqual(0, installed.returncode, installed.stderr)
+        self.assertTrue(installed.stdout.startswith(preview.stdout))
+        self.assertTrue(ws.entry.is_symlink())
+        self.assertEqual(REPO / "bin/memkb", ws.entry.resolve())
+        self.assertIn("name: memory-kb", ws.skill.read_text())
+        self.assertEqual(hosts_before, snapshot_paths(*ws.hosts.values()))
+
+        note = ws.vault / "10-research" / "owner.md"
+        note.write_text("# User content\n", encoding="utf-8")
+        template = ws.vault / "_templates/research.md"
+        template.write_text("# A custom template\n", encoding="utf-8")
+        command, fragments, generic = self.config_sections()
+        expected_env = {"MEMKB_ROOT": str(ws.state), "MEMKB_VAULT": str(ws.vault)}
+        self.assertEqual(
+            ["codex", "mcp", "add", "memkb",
+             "--env", f"MEMKB_ROOT={ws.state}", "--env", f"MEMKB_VAULT={ws.vault}", "--", str(ws.entry), "mcp"],
+            command,
+        )
+        agy = json.loads(fragments["Antigravity"])["mcpServers"]["memkb"]
+        self.assertEqual({"command": str(ws.entry), "args": ["mcp"], "env": expected_env}, agy)
+        for host, fragment in fragments.items():
+            ws.hosts[host].write_text(fragment.strip() + "\n", encoding="utf-8")
+
+        before = snapshot_paths(ws.root, REPO / "memkb")
+        rerun_preview = self.install("--dry-run")
+        self.assertEqual(0, rerun_preview.returncode, rerun_preview.stderr)
+        self.assertIn("SQLite FTS5 trigram: available", rerun_preview.stdout)
+        self.assertTrue(all(line.startswith("skip ") for line in rerun_preview.stdout.splitlines()[1:]))
+        rerun = self.install()
+        self.assertEqual(0, rerun.returncode, rerun.stderr)
+        self.assertIn("Codex TOML", self.cli("init"))
+        report = json.loads(self.cli("doctor"))
+        self.assertEqual("initialized", report["workspace"]["status"])
+        self.assertEqual("ready", report["command"]["status"])
+        self.assertEqual("ready", report["skill"]["status"])
+        self.assertEqual({"configured"}, {host["status"] for host in report["hosts"].values()})
+        self.assertEqual(before, snapshot_paths(ws.root, REPO / "memkb"))
+        protected = snapshot_paths(note, template, *ws.hosts.values())
+        upgrade = self.install("--upgrade-templates")
+        self.assertEqual(0, upgrade.returncode, upgrade.stderr)
+        self.assertIn("reference for customized asset", upgrade.stdout)
+        self.assertEqual(protected, snapshot_paths(note, template, *ws.hosts.values()))
+
+        generic_config = ws.root / "generic config.yml"
+        generic_config.write_text(generic, encoding="utf-8")
+        report = json.loads(self.cli("doctor", "--dsh-config", str(generic_config)))
+        self.assertEqual("compatibility_only", report["hosts"]["dsh"]["status"])
+        self.assertIn("native Cordis requires", report["hosts"]["dsh"]["reason"])
+
+    def test_at_14_host_configs_remain_missing_and_doctor_identifies_broken_entry(self):
+        ws = self.fixture
+        for config in ws.hosts.values():
+            config.unlink()
+        before = snapshot_paths(*(config.parent for config in ws.hosts.values()))
+        self.assertEqual(0, self.install().returncode)
+        self.cli("init")
+        self.assertEqual({"missing"}, {host["status"] for host in json.loads(self.cli("doctor"))["hosts"].values()})
+        ws.entry.unlink()
+        ws.entry.symlink_to(ws.root / "missing executable")
+        snapshot = snapshot_paths(ws.root)
+        report = json.loads(self.cli("doctor"))
+        self.assertEqual("broken", report["command"]["status"])
+        self.assertEqual("initialized", report["workspace"]["status"])
+        self.assertEqual(snapshot, snapshot_paths(ws.root))
+        self.assertEqual(before, snapshot_paths(*(config.parent for config in ws.hosts.values())))
+
+    def test_at_14_upgrade_backs_up_only_exact_system_originals(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        before_hosts = snapshot_paths(*ws.hosts.values())
+        baseline = json.loads((ws.state / "config.json").read_text())
+        release = ws.root / "updated assets"
+        shutil.copytree(REPO / "assets/vault", release)
+        index = ws.vault / "INDEX.md"
+        old_bytes = index.read_bytes()
+        next_index = old_bytes + b"\nCurrent release update.\n"
+        (release / "INDEX.md").write_bytes(next_index)
+        custom_file = ws.vault / "_templates/research.md"
+        custom_file.write_text("# user-edited template\n", encoding="utf-8")
+        original_custom = snapshot_paths(custom_file)
+        body = ws.vault / "10-research" / "body.md"
+        body.write_text("# User content\n", encoding="utf-8")
+        original_body = snapshot_paths(body)
+
+        with patch("memkb.ops._VAULT_ASSETS_ROOT", release), patch("memkb.ops.TEMPLATE_VERSION", "1.1.0"):
+            before = snapshot_paths(ws.root)
+            preview = ops.install_workspace(dry_run=True, upgrade_templates=True).steps
+            self.assertEqual(before, snapshot_paths(ws.root))
+            self.assertTrue(any(step.path == index and step.action == "replace" for step in preview))
+            self.assertIn("backup of original system asset", {step.reason for step in preview})
+            ops.install_workspace(upgrade_templates=True)
+            self.assertEqual(next_index, index.read_bytes())
+            backups = list((ws.state / "backups/template-assets").iterdir())
+            self.assertEqual(1, len(backups))
+            self.assertEqual(old_bytes, backups[0].read_bytes())
+            references = list(custom_file.parent.glob("research.memkb-1.1.0-*.md"))
+            self.assertEqual(1, len(references))
+            self.assertEqual((release / "_templates/research.md").read_bytes(), references[0].read_bytes())
+            config = json.loads((ws.state / "config.json").read_text())
+            self.assertEqual(baseline["vault_id"], config["vault_id"])
+            self.assertEqual(baseline["vault_path"], config["vault_path"])
+            self.assertEqual("1.1.0", config["template_version"])
+            before_repeat = snapshot_paths(ws.root)
+            ops.install_workspace(upgrade_templates=True)
+            self.assertEqual(before_repeat, snapshot_paths(ws.root))
+
+        self.assertEqual(original_custom, snapshot_paths(custom_file))
+        self.assertEqual(original_body, snapshot_paths(body))
+        self.assertEqual(before_hosts, snapshot_paths(*ws.hosts.values()))
+
+    def test_install_preview_and_execution_refuse_a_conflict_without_changes(self):
+        ws = self.fixture
+        ws.entry.write_text("foreign executable\n", encoding="utf-8")
+        for flags in ((), ("--dry-run",)):
+            with self.subTest(flags=flags):
+                before = snapshot_paths(ws.root)
+                result = self.install(*flags)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("INSTALL_CONFLICT", result.stderr)
+                self.assertEqual(before, snapshot_paths(ws.root))
+        ws.entry.unlink()
+        ws.skill.parent.rmdir()
+        outside = ws.root / "external skill"
+        outside.mkdir()
+        ws.skill.parent.symlink_to(outside)
+        before = snapshot_paths(ws.root)
+        for flags in ((), ("--dry-run",)):
+            result = self.install(*flags)
+            self.assertIn("PATH_BOUNDARY_VIOLATION", result.stderr)
+            self.assertEqual(before, snapshot_paths(ws.root))
+
+        env = dict(ws.env, MEMKB_ROOT=str(ws.hosts["Codex"].parent))
+        result = self.install("--dry-run", env=env)
+        self.assertIn("PATH_BOUNDARY_VIOLATION", result.stderr)
+        self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_doctor_reports_legacy_vault_and_domain_failures_without_writing(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        self.cli(
+            "pref", "upsert", "--request-id", "diagnostic-preference", "--statement", "Keep a test preference",
+            "--source-quote", "Keep a test preference", "--source-client", "cli",
+        )
+        (ws.state / "views/USER.md").write_text("stale view", encoding="utf-8")
+        (ws.state / "draft_state.sqlite").write_bytes(b"invalid draft database")
+        (ws.state / "kb-index.sqlite").write_bytes(b"invalid index database")
+        (ws.vault / "INDEX.md").write_text("Run kb promote", encoding="utf-8")
+        (ws.vault / "治理看板.base").write_text("views: []", encoding="utf-8")
+        (ws.vault / "_templates/concept.md").write_text("---\nid: fixed-slug\n---\n", encoding="utf-8")
+        for name in ("one", "two"):
+            (ws.vault / "10-research" / (name + ".md")).write_text(
+                f"---\nid: collision\nstatus: verified\ntitle: {name}\n---\n", encoding="utf-8",
+            )
+        (ws.vault / "10-research/broken.md").write_text('---\nstatus: "invalid\n---\n', encoding="utf-8")
+        _, fragments, _ = self.config_sections()
+        ws.hosts["Codex"].write_text(fragments["Codex"] + "[unclosed\n", encoding="utf-8")
+        ws.hosts["Antigravity"].write_text("{invalid", encoding="utf-8")
+        ws.hosts["DeepSeek Harness"].write_text(
+            fragments["DeepSeek Harness"].replace("args: [mcp]", "args: [mcp"),
+            encoding="utf-8",
+        )
+
+        before = snapshot_paths(ws.root)
+        report = json.loads(self.cli("doctor"))
+        self.assertEqual({"INDEX.md", "治理看板.base", "_templates/concept.md"}, set(report["vault"]["old_skeleton"]))
+        self.assertEqual(1, report["vault"]["anomaly_counts"]["YAML_PARSE_ERROR"])
+        self.assertEqual(2, report["vault"]["anomaly_counts"]["DUPLICATE_ID"])
+        self.assertFalse(report["databases"]["preferences"]["view_sync_status"]["up_to_date"])
+        self.assertEqual(1, report["databases"]["preferences"]["active_preference_count"])
+        self.assertEqual("error", report["databases"]["draft_state"]["status"])
+        self.assertEqual("KB_DEGRADED", report["databases"]["kb_index"]["code"])
+        self.assertEqual({"invalid"}, {host["status"] for host in report["hosts"].values()})
+        self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_doctor_accepts_default_paths_without_redundant_host_environment(self):
+        ws = self.fixture
+        env = {key: value for key, value in ws.env.items() if key not in ("MEMKB_ROOT", "MEMKB_VAULT")}
+        ws.hosts["Codex"].write_text(
+            f'[mcp_servers.memkb]\ncommand = {json.dumps(str(REPO / "bin/memkb"))}\nargs = ["mcp"]\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            "configured", json.loads(self.cli("doctor", env=env))["hosts"]["codex"]["status"]
+        )
+        bound = dict(env, MEMKB_VAULT=str(ws.vault))
+        self.assertEqual(
+            ["MEMKB_VAULT"], json.loads(self.cli("doctor", env=bound))["hosts"]["codex"]["fields"]
+        )
+        self.cli("init", env=bound)
+        before = snapshot_paths(ws.root)
+        report = json.loads(self.cli("doctor", env=env))
+        self.assertEqual("config.json", report["workspace"]["vault_source"])
+        self.assertEqual(str(ws.vault), report["workspace"]["vault_root"])
+        self.assertEqual("configured", report["hosts"]["codex"]["status"])
+        self.assertEqual(before, snapshot_paths(ws.root))
+        custom = json.loads(self.cli("doctor"))
+        self.assertEqual(["MEMKB_ROOT", "MEMKB_VAULT"], custom["hosts"]["codex"]["fields"])
+
+    def test_legacy_toml_rejects_malformed_text_around_valid_memkb_settings(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        _, fragments, _ = self.config_sections()
+        generated = fragments["Codex"]
+        self.assertEqual(["mcp"], ops._codex_server_legacy(generated)["args"])
+        for tail in ('[unclosed\n', '[unrelated]\nstray text\n', '[unrelated]\nnote = """unfinished\n'):
+            with self.subTest(tail=tail):
+                ws.hosts["Codex"].write_text(generated + tail, encoding="utf-8")
+                before = snapshot_paths(ws.root)
+                with self.assertRaises(ValueError):
+                    ops._codex_server_legacy(generated + tail)
+                self.assertEqual("invalid", json.loads(self.cli("doctor"))["hosts"]["codex"]["status"])
+                self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_upgrade_preserves_edit_captured_between_plan_and_publication(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        index = ws.vault / "INDEX.md"
+        original = index.read_bytes()
+        release = ws.root / "new templates"
+        shutil.copytree(REPO / "assets/vault", release)
+        updated = original + b"\nRevised by a later release.\n"
+        (release / index.name).write_bytes(updated)
+        new_edit = b"# Changed while the upgrade was starting.\n"
+        real_rename = os.rename
+
+        def edit_before_capture(source, destination, **kwargs):
+            if source == destination == index.name:
+                index.write_bytes(new_edit)
+            return real_rename(source, destination, **kwargs)
+
+        with patch("memkb.ops._VAULT_ASSETS_ROOT", release):
+            with patch("memkb.ops.os.rename", side_effect=edit_before_capture):
+                with self.assertRaises(runtime.MemKBError) as raised:
+                    ops.install_workspace(upgrade_templates=True)
+            self.assertEqual("INSTALL_CONFLICT", raised.exception.code)
+            self.assertEqual(new_edit, index.read_bytes())
+            self.assertEqual([], list(ws.vault.glob(".memkb-preserved-*")))
+            self.assertEqual(original, next((ws.state / "backups/template-assets").iterdir()).read_bytes())
+            ops.install_workspace(upgrade_templates=True)
+            self.assertEqual(new_edit, index.read_bytes())
+            self.assertEqual(updated, next(ws.vault.glob("INDEX.memkb-*.md")).read_bytes())
+
+    def test_interrupted_version_update_retains_vault_binding(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        config = ws.state / "config.json"
+        original = config.read_bytes()
+
+        def interrupt_replace(*args, **kwargs):
+            self.assertEqual(original, config.read_bytes())
+            raise OSError("interrupted publication")
+
+        with patch("memkb.ops.TEMPLATE_VERSION", "1.1.0"):
+            with patch("memkb.runtime.os.replace", side_effect=interrupt_replace):
+                with self.assertRaises(runtime.MemKBError):
+                    ops.install_workspace(upgrade_templates=True)
+            self.assertEqual(original, config.read_bytes())
+            ops.install_workspace(upgrade_templates=True)
+
+        binding = json.loads(config.read_bytes())
+        self.assertEqual(json.loads(original)["vault_id"], binding["vault_id"])
+        self.assertEqual("1.1.0", binding["template_version"])
+
+    def test_upgrade_preserves_both_files_when_a_target_reappears(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        index = ws.vault / "INDEX.md"
+        original = index.read_bytes()
+        release = ws.root / "new templates"
+        shutil.copytree(REPO / "assets/vault", release)
+        (release / index.name).write_bytes(original + b"\nRevised by a later release.\n")
+        actual_create = ops.atomic_create_text
+        new_edit = b"# Editor created a new target after capture.\n"
+
+        def create_new_target(root, name, contents):
+            if root == ws.vault and name == index.name:
+                index.write_bytes(new_edit)
+            return actual_create(root, name, contents)
+
+        with patch("memkb.ops._VAULT_ASSETS_ROOT", release):
+            with patch("memkb.ops.atomic_create_text", side_effect=create_new_target):
+                with self.assertRaises(runtime.MemKBError) as raised:
+                    ops.install_workspace(upgrade_templates=True)
+            self.assertEqual("INSTALL_CONFLICT", raised.exception.code)
+            preserved = Path(raised.exception.details["preserved_path"])
+            self.assertEqual(original, preserved.read_bytes())
+            self.assertEqual(new_edit, index.read_bytes())
+            ops.install_workspace(upgrade_templates=True)
+            self.assertEqual(original, preserved.read_bytes())
+            self.assertEqual(new_edit, index.read_bytes())
+            self.assertEqual((release / index.name).read_bytes(), next(ws.vault.glob("INDEX.memkb-*.md")).read_bytes())
+
+    def test_missing_trigram_is_reported_before_install_writes_and_allows_preferences(self):
+        ws = self.fixture
+        before = snapshot_paths(ws.root, REPO / "memkb")
+
+        probes = []
+
+        def missing_trigram():
+            probes.append((ws.state.exists(), ws.vault.exists()))
+            raise sqlite3.OperationalError("no such tokenizer: trigram")
+
+        with patch("memkb.ops._check_trigram", side_effect=missing_trigram):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(0, memkb_cli.main(["install", "--dry-run"]))
+            self.assertEqual(before, snapshot_paths(ws.root, REPO / "memkb"))
+            self.assertIn("SQLite FTS5 trigram: unavailable", output.getvalue())
+            self.assertIn("Preference tools remain available", output.getvalue())
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(0, memkb_cli.main(["install"]))
+            self.assertIn("SQLite FTS5 trigram: unavailable", output.getvalue())
+        self.assertEqual([(False, False), (False, False), (True, True)], probes)
+        self.assertTrue(ws.entry.is_symlink())
+        self.assertEqual([], json.loads(self.cli("pref", "read"))["preferences"])
+
+    def test_doctor_rejects_wrong_draft_schema_and_keeps_database_read_only(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        database = ws.state / kb_draft.DRAFT_DATABASE
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE TABLE draft_idempotency(dummy INTEGER)")
+        before = snapshot_paths(ws.root)
+        draft = json.loads(self.cli("doctor"))["databases"]["draft_state"]
+        self.assertEqual("error", draft["status"])
+        self.assertIn("schema check failed", draft["message"])
+        self.assertEqual(before, snapshot_paths(ws.root))
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("DROP TABLE draft_idempotency")
+            connection.execute(kb_draft._SCHEMA)
+        before = snapshot_paths(ws.root)
+        self.assertEqual("ready", json.loads(self.cli("doctor"))["databases"]["draft_state"]["status"])
+        self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_us_04_unmarked_formal_note_is_searchable_and_doctor_reports_missing_fields(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        relative = "10-research/untagged.md"
+        chapter = "# Draft diagnostics\n\nA distinctive subject for the unmarked fixture.\n"
+        (ws.vault / relative).write_text(chapter, encoding="utf-8")
+        searched = json.loads(self.cli("kb", "search", "--query", "distinctive subject"))["results"]
+        self.assertEqual(1, len(searched))
+        result = searched[0]
+        self.assertEqual(("path", relative, "unmarked_formal", "状态未填写"), (
+            result["target_kind"], result["target"], result["effective_status"], result["status_label"],
+        ))
+        read = json.loads(self.cli("kb", "read", "--target-kind", "path", "--target", relative))
+        self.assertEqual(chapter, read["body_md"])
+        before = snapshot_paths(ws.root)
+        doctor = json.loads(self.cli("doctor"))
+        note = next(note for note in doctor["vault"]["notes"] if note["rel_path"] == relative)
+        self.assertEqual("unmarked_formal", note["effective_status"])
+        self.assertTrue({"id", "status"}.issubset(note["missing_fields"]))
+        self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_installed_skill_documents_revocation_confirmation_and_redaction(self):
+        self.assertEqual(0, self.install().returncode)
+        skill = self.fixture.skill.read_text(encoding="utf-8")
+        for text in (
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", "暂停写入", "revoked_matches", "再次明确确认",
+            "confirm_revoked_pref_id", "confirm_revoked_version",
+            "`source_quote`、`confirmation_note`、`user_confirmation_note` 脱敏",
+            "最少片段", "实际措辞和来源", "不能写作用户原话或伪造用户确认",
+        ):
+            self.assertIn(text, skill)

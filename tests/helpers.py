@@ -52,7 +52,7 @@ class WorkspaceFixture:
         self.hosts = {
             "Codex": self.home / ".codex/config.toml",
             "Antigravity": self.home / ".gemini/config/mcp_config.json",
-            "DeepSeek Harness": self.home / ".deepseek/cordis.patch.yml",
+            "DeepSeek Harness": self.home / ".dsh/cordis.patch.yml",
         }
         self.tmp = self.root / "tmp"
         self.working_directory = self.root / "cwd"
@@ -61,7 +61,11 @@ class WorkspaceFixture:
             directory.mkdir(parents=True)
         for name, path in {"Skill": self.skill, **self.hosts}.items():
             path.parent.mkdir(parents=True)
-            path.write_text(f"# Fixture for {name}\n", encoding="utf-8")
+            contents = {
+                "Antigravity": '{"mcpServers": {}}\n',
+                "DeepSeek Harness": "[]\n",
+            }
+            path.write_text(contents.get(name, f"# Fixture for {name}\n"), encoding="utf-8")
 
         git = shutil.which("git")
         if git is None:

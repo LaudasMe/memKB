@@ -67,6 +67,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _ArgumentParser(prog="memkb")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="initialize the local state and Vault")
+    commands.add_parser("print-config", help="print copyable MCP settings for the three hosts")
+    doctor = commands.add_parser("doctor", help="inspect local and host health without writes")
+    doctor.add_argument("--dsh-config", metavar="FILE", help="inspect an explicit DSH profile or overlay")
+    install = commands.add_parser("install", help="install the checkout, workspace assets and Skill")
+    install.add_argument("--dry-run", action="store_true", help="preview files without writing")
+    install.add_argument("--upgrade-templates", action="store_true", help="upgrade backed-up original assets")
     commands.add_parser("mcp", help="serve the MCP stdio interface")
     _add_business_commands(commands)
     arguments = vars(parser.parse_args(argv))
@@ -80,6 +86,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if command == "init":
             config = ops.init_workspace()
             print(f"Vault ready: {config.vault_path} ({config.vault_id})")
+            print(ops.print_config())
+        elif command == "print-config":
+            print(ops.print_config())
+        elif command == "doctor":
+            print(json.dumps(ops.doctor(dsh_config=arguments["dsh_config"]), indent=2, ensure_ascii=False))
+        elif command == "install":
+            report = ops.install_workspace(**arguments)
+            if report.trigram["status"] == "ready":
+                print("SQLite FTS5 trigram: available")
+            else:
+                print(f"SQLite FTS5 trigram: unavailable ({report.trigram['message']})")
+                print("Preference tools remain available. Knowledge tools require SQLite with FTS5 trigram.")
+            for step in report.steps:
+                print(f"{step.action:7} {step.path} ({step.reason})")
+            if not arguments["dry_run"]:
+                print(ops.print_config())
+                print(json.dumps(ops.doctor(), indent=2, ensure_ascii=False))
         else:
             tool = arguments.pop("tool")
             source = arguments.pop("arguments_json", None)
