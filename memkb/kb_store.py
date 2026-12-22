@@ -4,6 +4,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -38,6 +39,9 @@ from .runtime import (
 )
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+_UNVERIFIED_DRAFT_ID = re.compile(
+    rb"""(?:id|"id"|'id'):[ 	]*['"]?(kb-[0-9]{8}-[0-9a-f]{6})(?:['" 	#]|$)"""
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -49,6 +53,7 @@ class ScannedNote:
     size: int
     content_sha256: str
     is_utf8: bool = True
+    unverified_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -89,6 +94,20 @@ def _relative_to_vault(paths: RuntimePaths, physical: Path) -> Path:
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION", f"Path {physical} must be inside {paths.vault_root}"
         ) from None
+
+
+def _unverified_draft_ids(data):
+    lines = data.splitlines()
+    if not lines or lines[0].removeprefix(b"\xef\xbb\xbf").rstrip(b" \t") != b"---":
+        return ()
+    ids = []
+    for line in lines[1:]:
+        if line.rstrip(b" \t") in (b"---", b"..."):
+            break
+        match = _UNVERIFIED_DRAFT_ID.match(line)
+        if match:
+            ids.append(match[1].decode("ascii"))
+    return tuple(ids)
 
 
 def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = None) -> ScannedNote:
@@ -139,10 +158,24 @@ def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = N
     note = classify_note(relative.as_posix(), parsed, mtime_ns=info.st_mtime_ns)
     return ScannedNote(
         note, info.st_ino, info.st_mtime_ns, info.st_size, sha256(data).hexdigest(), is_utf8,
+        _unverified_draft_ids(data) if parsed.parse_error else (),
     )
 
 
-def _scan_directory(paths, vault_fd, directory, notes):
+def _directory_stamp(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _directory_stamp_at(vault_fd, directory):
+    try:
+        return _directory_stamp(os.stat(directory, dir_fd=vault_fd, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+def _scan_directory(paths, vault_fd, directory, notes, directory_stamps=None):
+    if directory_stamps is not None:
+        directory_stamps[directory] = _directory_stamp_at(vault_fd, directory)
     physical = resolve_vault_path(paths, directory)
     relative = _relative_to_vault(paths, physical)
     if relative != directory:
@@ -159,6 +192,10 @@ def _scan_directory(paths, vault_fd, directory, notes):
         except OSError as error:
             raise _unavailable(physical, error) from error
         try:
+            if directory_stamps is not None and (
+                _directory_stamp(os.fstat(descriptor)) != directory_stamps[directory]
+            ):
+                raise MemKBError("VAULT_UNAVAILABLE", f"Directory changed during scan: {directory}")
             with os.scandir(descriptor) as entries:
                 children = sorted(
                     (entry.name, entry.is_dir(follow_symlinks=False), entry.is_symlink())
@@ -173,7 +210,7 @@ def _scan_directory(paths, vault_fd, directory, notes):
             # Check for escapes. The scan already includes actual notes at their own paths.
             resolve_vault_path(paths, child)
         elif is_dir:
-            _scan_directory(paths, vault_fd, child, notes)
+            _scan_directory(paths, vault_fd, child, notes, directory_stamps)
         elif child.suffix.lower() == ".md":
             entry = read_note(paths, child.as_posix(), vault_fd=vault_fd)
             if entry.note.rel_path != child.as_posix():
@@ -182,7 +219,7 @@ def _scan_directory(paths, vault_fd, directory, notes):
     return True
 
 
-def scan_vault(paths: Optional[RuntimePaths] = None) -> VaultSnapshot:
+def scan_vault(paths: Optional[RuntimePaths] = None, *, stable: bool = False) -> VaultSnapshot:
     """Return a checked, read-only snapshot for indexing and health checks."""
     paths = paths if paths is not None else resolve_runtime_paths()
     try:
@@ -193,12 +230,21 @@ def scan_vault(paths: Optional[RuntimePaths] = None) -> VaultSnapshot:
     notes = []
     missing = []
     try:
-        for directory in KNOWLEDGE_DIRECTORIES:
-            if not _scan_directory(paths, vault_fd, Path(directory), notes):
-                missing.append(directory)
+        root_stamp = _directory_stamp(os.fstat(vault_fd)) if stable else None
+        directory_stamps = {} if stable else None
         try:
-            if not os.path.samestat(os.fstat(vault_fd), paths.vault_root.lstat()):
+            for directory in KNOWLEDGE_DIRECTORIES:
+                if not _scan_directory(paths, vault_fd, Path(directory), notes, directory_stamps):
+                    missing.append(directory)
+            current_root = paths.vault_root.lstat()
+            if not os.path.samestat(os.fstat(vault_fd), current_root):
                 raise MemKBError("VAULT_UNAVAILABLE", f"Vault changed during scan: {paths.vault_root}")
+            if directory_stamps is not None:
+                for directory, stamp in directory_stamps.items():
+                    if _directory_stamp_at(vault_fd, directory) != stamp:
+                        raise MemKBError("VAULT_UNAVAILABLE", f"Directory changed during scan: {directory}")
+                if _directory_stamp(paths.vault_root.lstat()) != root_stamp:
+                    raise MemKBError("VAULT_UNAVAILABLE", "Vault directories changed during scan")
         except OSError as error:
             raise _unavailable(paths.vault_root, error) from error
     finally:
@@ -206,7 +252,10 @@ def scan_vault(paths: Optional[RuntimePaths] = None) -> VaultSnapshot:
     classified = inspect_relationships(entry.note for entry in notes)
     return VaultSnapshot(
         tuple(
-            ScannedNote(note, entry.inode, entry.mtime_ns, entry.size, entry.content_sha256, entry.is_utf8)
+            ScannedNote(
+                note, entry.inode, entry.mtime_ns, entry.size, entry.content_sha256, entry.is_utf8,
+                entry.unverified_ids,
+            )
             for note, entry in zip(classified, notes)
         ),
         tuple(missing),
@@ -621,6 +670,7 @@ def diagnose_index(paths: Optional[RuntimePaths] = None) -> dict:
     """Inspect the index and its binding without initializing or updating state."""
     try:
         paths = _index_paths(paths)
+        _check_index_file(paths.state_root, _SYNC_LOCK)
         _check_index_files(paths)
         report = db.read_snapshot(
             paths.state_root, INDEX_DATABASE,
