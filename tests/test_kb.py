@@ -1,14 +1,23 @@
-"""Knowledge map and read-only diagnostics acceptance tests (AT-07 and AT-09)."""
+"""Vault classification, search, synchronization and live reading acceptance tests."""
 
 import os
+import sqlite3
+import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from helpers import isolated_workspace, snapshot_paths
+from memkb import db, kb_store
 from memkb.kb_parser import classify_note, inspect_relationships, parse_frontmatter
-from memkb.kb_store import diagnose_vault, kb_map, read_note, scan_vault
+from memkb.kb_store import (
+    INDEX_DATABASE, diagnose_index, diagnose_vault, kb_map, kb_read, kb_search, read_note,
+    reindex, scan_vault,
+)
 from memkb.runtime import MemKBError, resolve_runtime_paths
 
 
@@ -186,7 +195,7 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(sha256(raw).hexdigest(), expected_sha)
         target = self.workspace.vault / "10-research" / fixture.name
         target.write_bytes(raw)
-        roots = (fixture, self.workspace.vault, self.workspace.state, *self.workspace.external_paths)
+        roots = (fixture, self.workspace.vault, *self.workspace.external_paths)
         before = snapshot_paths(*roots)
 
         parsed = parse_frontmatter(target.read_bytes().decode("utf-8"))
@@ -212,9 +221,12 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(entry.content_sha256, expected_sha)
         self.assertEqual(entry.note.body_text, parsed.body)
         self.assertEqual(entry.note.anomalies, ())
+        state_before = snapshot_paths(self.workspace.state)
+        self.assertEqual(diagnose_vault()["notes"], [])
+        self.assertEqual(diagnose_index(), {"status": "missing"})
+        self.assertEqual(snapshot_paths(self.workspace.state), state_before)
         visible, = kb_map()["types"]["research"]["recent"]
         self.assertEqual((visible["target"], visible["title"]), ("at07-obsidian-yaml", "Complex # YAML"))
-        self.assertEqual(diagnose_vault()["notes"], [])
         self.assertEqual(sha256(target.read_bytes()).hexdigest(), expected_sha)
         self.assertEqual(snapshot_paths(*roots), before)
 
@@ -239,15 +251,17 @@ class VaultTests(unittest.TestCase):
             path = self.note(relative, fields, "# Heading\n\n" + "句" * 205 + "\n\nLater paragraph.")
             os.utime(path, (86400, 86400))
         self.note("40-concepts/unencoded.md").write_bytes(b"---\ntitle: \xff\n---\n")
-        for name in ("kb-index.sqlite", "kb-index.sqlite-wal", "kb-index.sqlite-shm", "draft_state.sqlite"):
-            (self.workspace.state / name).write_bytes(b"prior snapshot")
-
-        roots = (self.workspace.vault, self.workspace.state, *self.workspace.external_paths)
+        draft_db = self.workspace.state / "draft_state.sqlite"
+        draft_db.write_bytes(b"prior snapshot")
+        roots = (self.workspace.vault, draft_db, *self.workspace.external_paths)
         before = snapshot_paths(*roots)
         scan = {entry.note.rel_path: entry for entry in scan_vault().notes}
         default_map = kb_map(max_recent_per_type=1)
         full_map = kb_map(include_drafts=True, max_recent_per_type=1)
+        state_before = snapshot_paths(self.workspace.state)
         health = diagnose_vault()
+        self.assertEqual(diagnose_index()["status"], "ready")
+        self.assertEqual(snapshot_paths(self.workspace.state), state_before)
         self.assertEqual(snapshot_paths(*roots), before)
 
         for relative, fields, status in cases:
@@ -318,6 +332,8 @@ class VaultTests(unittest.TestCase):
         self.note("40-concepts/second.md", "id: duplicate\nstatus: verified")
         before = snapshot_paths(self.workspace.vault, self.workspace.state)
         health = diagnose_vault()
+        self.assertEqual(before, snapshot_paths(self.workspace.vault, self.workspace.state))
+        before_vault = snapshot_paths(self.workspace.vault)
         by_path = {item["rel_path"]: item["anomalies"] for item in health["notes"]}
         for doc_id, anomaly in (
             ("missing", "SUPERSEDES_MISSING"), ("self", "SUPERSEDES_SELF"),
@@ -336,7 +352,7 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(result["duplicate_id_count"], 2)
         duplicate, = result["types"]["research"]["recent"]
         self.assertEqual((duplicate["target_kind"], duplicate["target"]), ("path", "10-research/first.md"))
-        self.assertEqual(before, snapshot_paths(self.workspace.vault, self.workspace.state))
+        self.assertEqual(before_vault, snapshot_paths(self.workspace.vault))
 
     def test_unavailable_vault_and_missing_knowledge_directory(self):
         (self.workspace.vault / "10-research/.gitkeep").unlink()
@@ -351,6 +367,7 @@ class VaultTests(unittest.TestCase):
 
     def test_unreadable_note_returns_an_explicit_error(self):
         note = self.note("10-research/private.md", "status: verified")
+        kb_map()
         before = snapshot_paths(self.workspace.state, self.workspace.vault)
         original_open = os.open
 
@@ -421,6 +438,7 @@ class VaultTests(unittest.TestCase):
         external = self.workspace.root / "outside"
         external.mkdir()
         (external / "outside.md").write_text("Outside note", encoding="utf-8")
+        kb_map()
         for relative, target in (
             ("10-research/leak.md", external / "outside.md"),
             ("10-research/linked-dir", external),
@@ -449,3 +467,394 @@ class VaultTests(unittest.TestCase):
         with self.assertRaises(MemKBError) as context:
             kb_map(include_drafts="false")
         self.assertEqual(context.exception.code, "INVALID_ARGUMENT")
+
+    def assert_kb_error(self, code, action, **arguments):
+        with self.assertRaises(MemKBError) as context:
+            action(**arguments)
+        self.assertEqual(code, context.exception.code, str(context.exception))
+        return context.exception.details
+
+    def indexed_rows(self):
+        return db.read_snapshot(
+            self.workspace.state, INDEX_DATABASE,
+            (("SELECT * FROM kb_docs ORDER BY rel_path", ()), ("SELECT * FROM kb_fts ORDER BY rel_path", ())),
+        )
+
+    def test_at_11_literal_mixed_terms_field_ranking_and_filters(self):
+        self.note("10-research/one.md", "title: SQLite 记忆\ntags: [tagA, tagB]", "标识 one")
+        self.note("10-research/two.md", "title: Tags\ntags: [SQLite, 记忆]\nupdated_at: 2026-12-24")
+        self.note("20-decisions/three.md", "summary: SQLite 记忆\nupdated_at: 2026-12-25")
+        self.note("30-playbooks/four.md", "summary: Long\nupdated_at: 2026-12-26", "SQLite 记忆")
+        self.note("10-research/five.md", "title: SQLite")
+        self.note("10-research/six.md", "title: 记忆")
+        self.note("40-concepts/characters.md", "summary: symbols", 'code_"[ and 100% \\path')
+        self.note("40-concepts/other.md", "summary: more", "another note")
+        self.note("10-research/draft.md", "status: draft\ntitle: SQLite 记忆")
+        self.note("10-research/deprecated.md", "status: deprecated\ntitle: SQLite 记忆")
+        self.note("10-research/invalid.md", "scope: project:private\ntitle: SQLite 记忆")
+        self.note("00-inbox/typed.md", "type: research\ntitle: SQLite 记忆")
+
+        def targets(query, **filters):
+            return [row["target"] for row in kb_search(query=query, **filters)["results"]]
+
+        self.assertEqual(
+            ["10-research/one.md", "10-research/two.md", "20-decisions/three.md", "30-playbooks/four.md"],
+            targets("SQLite 记忆"),
+        )
+        self.assertEqual(["10-research/one.md"], targets("QLit 记", tags=["tagA", "tagB"], doc_type="research"))
+        self.assertEqual([], targets("SQLite", tags=["tag"]))
+        self.assertEqual(["10-research/one.md"], targets("SQLite 记忆", limit=1))
+        for literal in ('%', '_', '[', '"', '\\', 'e_"[', '100%', '标识'):
+            with self.subTest(literal=literal):
+                expected = "10-research/one.md" if literal == "标识" else "40-concepts/characters.md"
+                self.assertEqual([expected], targets(literal))
+        expanded = targets("SQLite 记忆", include_drafts=True, include_deprecated=True)
+        self.assertIn("00-inbox/typed.md", expanded)
+        self.assertIn("10-research/draft.md", expanded)
+        self.assertIn("10-research/deprecated.md", expanded)
+        self.assertNotIn("10-research/invalid.md", expanded)
+
+        for params in (
+            {"query": "\0bad"}, {"query": ""}, {"query": []}, {"query": "x", "limit": True},
+            {"query": "x", "doc_type": "other"}, {"query": "x", "tags": "tag"},
+            {"query": "x", "tags": [1]}, {"query": "x", "include_deprecated": "false"},
+        ):
+            with self.subTest(params=params):
+                self.assert_kb_error("INVALID_ARGUMENT", kb_search, **params)
+
+    def test_at_12_same_length_and_timestamp_change_and_delete(self):
+        note = self.note("10-research/change.md", "id: changing", "alpha scent")
+        self.note("00-inbox/retained.md", "id: retained")
+        self.assertEqual(1, len(kb_search(query="alpha")["results"]))
+        previous, previous_fts = self.indexed_rows()
+        original = note.stat()
+        note.write_bytes(note.read_bytes().replace(b"alpha", b"bravo"))
+        os.utime(note, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(original.st_size, note.stat().st_size)
+        self.assertEqual([], kb_search(query="alpha")["results"])
+        changed, = kb_search(query="bravo")["results"]
+        self.assertEqual(changed["target"], "changing")
+        docs, fts = self.indexed_rows()
+        self.assertNotEqual(previous[1]["content_sha256"], docs[1]["content_sha256"])
+        self.assertNotEqual(previous_fts[1], fts[1])
+        self.assertEqual(previous[0], docs[0])
+        note.unlink()
+        self.assertEqual([], kb_search(query="bravo")["results"])
+        docs, fts = self.indexed_rows()
+        self.assertEqual([previous[0]], docs)
+        self.assertEqual([previous_fts[0]], fts)
+
+    def test_at_12_partial_enumeration_and_missing_vault_preserve_both_tables(self):
+        self.note("00-inbox/draft.md", "id: prior-draft")
+        self.note("10-research/formal.md", "id: prior-formal")
+        kb_map()
+        before = self.indexed_rows()
+        before_state = snapshot_paths(self.workspace.state)
+        self.note("00-inbox/draft.md", "id: new-draft")
+        research = self.workspace.vault / "10-research"
+        scandir = os.scandir
+
+        @contextmanager
+        def fail_during_iteration(descriptor):
+            with scandir(descriptor) as entries:
+                if not os.path.samestat(os.fstat(descriptor), research.stat()):
+                    yield entries
+                    return
+
+                def incomplete_entries():
+                    yield next(entries)
+                    raise FileNotFoundError("fixture directory disappeared during enumeration")
+
+                yield incomplete_entries()
+
+        with patch("memkb.kb_store.os.scandir", fail_during_iteration):
+            self.assert_kb_error("VAULT_UNAVAILABLE", kb_map)
+            self.assert_kb_error("VAULT_UNAVAILABLE", reindex)
+        self.assertEqual(before, self.indexed_rows())
+        self.assertEqual(before_state, snapshot_paths(self.workspace.state))
+        self.workspace.vault.rename(self.workspace.root / "offline")
+        self.assert_kb_error("VAULT_UNAVAILABLE", kb_search, query="formal")
+        self.assertEqual(before, self.indexed_rows())
+
+    def test_at_12_concurrent_scans_commit_in_order(self):
+        self.note("10-research/change.md", "id: changing", "oldtext")
+        scanned = Event()
+        competing = Event()
+        new_scanning = Event()
+        release = Event()
+        real_scan = scan_vault
+
+        def pause_old_scan(paths):
+            if scanned.is_set():
+                new_scanning.set()
+            snapshot = real_scan(paths)
+            if snapshot.notes[0].note.body_text == "oldtext":
+                scanned.set()
+                if not release.wait(5):
+                    raise AssertionError("Old scan was not released")
+            return snapshot
+
+        @contextmanager
+        def watch_competitor(paths):
+            if scanned.is_set():
+                competing.set()
+            with real_lock(paths):
+                yield
+
+        real_lock = kb_store._sync_lock
+        with patch("memkb.kb_store.scan_vault", pause_old_scan), patch("memkb.kb_store._sync_lock", watch_competitor):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                old_search = pool.submit(kb_search, query="oldtext")
+                try:
+                    self.assertTrue(scanned.wait(5))
+                    self.note("10-research/change.md", "id: changing", "newtext")
+                    new_search = pool.submit(kb_search, query="newtext")
+                    self.assertTrue(competing.wait(5))
+                    self.assertFalse(new_scanning.wait(0.1), "Competing scan must wait for the old commit")
+                finally:
+                    release.set()
+                self.assertEqual(1, len(old_search.result(timeout=5)["results"]))
+                self.assertEqual(1, len(new_search.result(timeout=5)["results"]))
+        docs, fts = self.indexed_rows()
+        self.assertEqual("newtext", docs[0]["body_text"])
+        self.assertEqual("newtext", fts[0]["body_text"])
+
+    def test_at_12_read_current_markdown_and_named_sections(self):
+        path = self.note("10-research/unmarked.md", "", "# Initial\nInitial")
+        match, = kb_search(query="initial")["results"]
+        self.assertEqual(("path", "状态未填写"), (match["target_kind"], match["status_label"]))
+        self.assertEqual("# Initial\nInitial", kb_read(target=match["target"], target_kind="path")["body_md"])
+
+        original = (
+            "# Repeated ###\r\nfirst\r\n```md\r\n# Fake\r\n```\r\n"
+            "<!--\r\n# Hidden\r\n-->\r\n"
+            "## Nested\r\nnested\r\n\r\n"
+            "Repeated\r\n========\r\nsecond\r\n"
+            "# Other\r\nthird\r\n\r\n"
+            "*Emphasized*\r\n------------\r\nemphasis section\r\n"
+        )
+        path.write_bytes(original.encode("utf-8"))
+        arguments = {"target": match["target"], "target_kind": "path"}
+        self.assertEqual(original, kb_read(**arguments)["body_md"])
+        actual = kb_read(**arguments, section="Repeated")["sections"]
+        self.assertEqual([
+            "# Repeated ###\r\nfirst\r\n```md\r\n# Fake\r\n```\r\n"
+            "<!--\r\n# Hidden\r\n-->\r\n## Nested\r\nnested\r\n\r\n",
+            "Repeated\r\n========\r\nsecond\r\n",
+        ], actual)
+        emphasized = kb_read(**arguments, section="*Emphasized*")
+        self.assertEqual(["*Emphasized*\r\n------------\r\nemphasis section\r\n"], emphasized["sections"])
+        for absent in ("Fake", "Hidden"):
+            missing = self.assert_kb_error("INVALID_ARGUMENT", kb_read, **arguments, section=absent)
+            self.assertEqual(
+                ["Repeated", "Nested", "Repeated", "Other", "*Emphasized*"],
+                missing["available_headings"],
+            )
+        path.rename(path.with_name("moved.md"))
+        self.assert_kb_error("PATH_NOT_FOUND_RESCAN", kb_read, **arguments)
+        self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_read, target="../other.md", target_kind="path")
+
+    def test_at_12_identity_and_visibility_are_rechecked_after_lookup(self):
+        original = "id: keep\nstatus: verified"
+        self.note("10-research/identity.md", original, "Original.")
+        self.note("20-decisions/replacement.md", "id: successor\nstatus: verified\nsupersedes: keep")
+        for changed in ("id: other\nstatus: verified", "status: verified"):
+            self.note("10-research/identity.md", original, "Original.")
+
+            def swap_before_read(paths, rel_path, *, vault_fd=None):
+                if vault_fd is None:
+                    old = self.workspace.vault / rel_path
+                    replacement = self.note("swap.md", changed, "Replacement body must not escape.")
+                    replacement.replace(old)
+                return read_note(paths, rel_path, vault_fd=vault_fd)
+
+            with patch("memkb.kb_store.read_note", swap_before_read):
+                details = self.assert_kb_error("PATH_NOT_FOUND_RESCAN", kb_read, target="keep")
+            self.assertNotIn("Replacement", str(details))
+
+        self.note("10-research/identity.md", original, "Original.")
+
+        def deprecate_before_read(paths, rel_path, *, vault_fd=None):
+            if vault_fd is None:
+                self.note(rel_path, "id: keep\nstatus: deprecated", "Retired.")
+            return read_note(paths, rel_path, vault_fd=vault_fd)
+
+        with patch("memkb.kb_store.read_note", deprecate_before_read):
+            details = self.assert_kb_error("INVALID_ARGUMENT", kb_read, target="keep")
+        self.assertEqual("successor", details["superseded_by"]["target"])
+        retired = kb_read(target="keep", allow_deprecated=True)
+        self.assertEqual(("Retired.", "successor"), (retired["body_md"], retired["superseded_by"]["target"]))
+
+        self.note("30-playbooks/duplicate.md", "id: keep\nstatus: draft")
+        self.note("40-concepts/duplicate.md", "id: keep\nstatus: verified")
+        details = self.assert_kb_error("DUPLICATE_NOTE_ID", kb_read, target="keep")
+        self.assertEqual([
+            "10-research/identity.md", "30-playbooks/duplicate.md", "40-concepts/duplicate.md",
+        ], details["paths"])
+        self.assert_kb_error("INVALID_ARGUMENT", kb_read, target="30-playbooks/duplicate.md", target_kind="path")
+        self.assertEqual(
+            "草稿-未审核",
+            kb_read(target="30-playbooks/duplicate.md", target_kind="path", allow_draft=True)["status_label"],
+        )
+
+    def test_explicit_rebuild_recovers_bound_and_damaged_indexes_without_touching_other_state(self):
+        self.note("10-research/reliable.md", "", "reliable")
+        workspace = self.workspace
+        cache = workspace.state / INDEX_DATABASE
+        for name in ("preferences.sqlite", "draft_state.sqlite"):
+            (workspace.state / name).write_bytes(name.encode())
+        roots = (workspace.vault, workspace.state / "config.json", workspace.state / "preferences.sqlite",
+                 workspace.state / "draft_state.sqlite", *workspace.external_paths)
+        immutable = snapshot_paths(*roots)
+
+        initial, = kb_search(query="reliable")["results"]
+        with closing(sqlite3.connect(cache)) as connection:
+            connection.execute("UPDATE index_meta SET value='no-match' WHERE key='vault_id'")
+            connection.commit()
+        for damage, expected in ((None, "CONFIG_CONFLICT"), (b"not a database", "KB_DEGRADED")):
+            if damage:
+                cache.write_bytes(damage)
+            before = snapshot_paths(workspace.state)
+            self.assertEqual(expected, diagnose_index()["code"])
+            self.assertEqual(before, snapshot_paths(workspace.state))
+            self.assert_kb_error(expected, kb_search, query="reliable")
+            self.assertEqual(before, snapshot_paths(workspace.state))
+            self.assertEqual({"note_count": 1}, reindex())
+            self.assertEqual([initial], kb_search(query="reliable")["results"])
+            self.assertEqual("ready", diagnose_index()["status"])
+            self.assertEqual(immutable, snapshot_paths(*roots))
+
+    def test_logically_damaged_index_requires_explicit_rebuild(self):
+        self.note("10-research/reliable.md", "id: reliable", "Find this note.")
+        initial = kb_search(query="Find")["results"]
+        cache = self.workspace.state / INDEX_DATABASE
+        with closing(sqlite3.connect(cache)) as connection:
+            connection.execute("DELETE FROM kb_fts WHERE rel_path='10-research/reliable.md'")
+            connection.commit()
+        damaged = self.indexed_rows()
+        before = snapshot_paths(cache, self.workspace.vault)
+        self.assertEqual((1, 0), tuple(map(len, damaged)))
+        self.assertEqual("KB_DEGRADED", diagnose_index()["code"])
+        self.assert_kb_error("KB_DEGRADED", kb_search, query="Find")
+        self.assert_kb_error("KB_DEGRADED", kb_map)
+        self.assertEqual(damaged, self.indexed_rows())
+        self.assertEqual(before, snapshot_paths(cache, self.workspace.vault))
+        self.assertEqual({"note_count": 1}, reindex())
+        self.assertEqual(initial, kb_search(query="Find")["results"])
+        self.assertEqual("ready", diagnose_index()["status"])
+
+    def test_at_12_unreadable_managed_subdirectory_preserves_both_tables(self):
+        self.note("10-research/selected.md", "id: before")
+        self.note("20-decisions/private.md", "id: hidden")
+        kb_map()
+        before = self.indexed_rows()
+        before_state = snapshot_paths(self.workspace.state)
+        self.note("10-research/selected.md", "id: changed")
+        self.assertIn("20-decisions", os.listdir(self.workspace.vault))
+        real_open = os.open
+
+        def deny_directory(path, flags, *args, **kwargs):
+            if path == "20-decisions" and kwargs.get("dir_fd") is not None:
+                raise PermissionError("fixture cannot open a managed directory")
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch("memkb.kb_store.os.open", deny_directory):
+            self.assert_kb_error("VAULT_UNAVAILABLE", kb_search, query="selected")
+            self.assert_kb_error("VAULT_UNAVAILABLE", reindex)
+        self.assertEqual(before, self.indexed_rows())
+        self.assertEqual(before_state, snapshot_paths(self.workspace.state))
+
+    def test_at_12_changed_note_rechecks_new_duplicates_and_refuses_repeated_edits(self):
+        rel_path = "10-research/changing.md"
+        fields = "id: changing\nstatus: verified"
+        self.note(rel_path, fields, "Original.")
+
+        def edit_and_add_duplicate(paths, selected, *, vault_fd=None):
+            if vault_fd is None:
+                self.note(selected, fields, "Modified body.")
+                self.note("40-concepts/duplicate.md", fields)
+            return read_note(paths, selected, vault_fd=vault_fd)
+
+        with patch("memkb.kb_store.read_note", edit_and_add_duplicate):
+            details = self.assert_kb_error("DUPLICATE_NOTE_ID", kb_read, target="changing")
+        self.assertEqual([rel_path, "40-concepts/duplicate.md"], details["paths"])
+        (self.workspace.vault / "40-concepts/duplicate.md").unlink()
+
+        reads = []
+
+        def keep_editing(paths, selected, *, vault_fd=None):
+            if vault_fd is None:
+                reads.append(selected)
+                self.note(selected, fields, f"Modified again, revision {len(reads)}.")
+            return read_note(paths, selected, vault_fd=vault_fd)
+
+        with patch("memkb.kb_store.read_note", keep_editing):
+            self.assert_kb_error("VAULT_UNAVAILABLE", kb_read, target="changing")
+        self.assertEqual([rel_path, rel_path], reads)
+
+    def test_failed_index_replacement_preserves_committed_orphan_wal(self):
+        note = self.note("10-research/stable.md", "id: stable\nsummary: Disk summary")
+        workspace = self.workspace
+        cache = workspace.state / INDEX_DATABASE
+        kb_map()
+        with_wal = """
+import os
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1])
+assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+connection.execute("PRAGMA wal_autocheckpoint=0")
+connection.execute("UPDATE kb_docs SET summary='Committed in WAL'")
+connection.execute("UPDATE kb_fts SET summary='Committed in WAL'")
+connection.commit()
+os._exit(0)
+"""
+        child = workspace.run([sys.executable, "-I", "-B", "-c", with_wal, str(cache)])
+        self.assertEqual(0, child.returncode, child.stderr)
+        wal = cache.with_name(cache.name + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+        before = self.indexed_rows()
+        self.assertEqual("Committed in WAL", before[0][0]["summary"])
+        for name in ("preferences.sqlite", "draft_state.sqlite"):
+            (workspace.state / name).write_bytes(name.encode())
+        persistent = (note, workspace.state / "preferences.sqlite", workspace.state / "draft_state.sqlite")
+        before_persistent = snapshot_paths(*persistent)
+
+        replace = os.replace
+
+        def fail_publication(source, destination, **kwargs):
+            if destination == INDEX_DATABASE:
+                raise OSError("fixture index publication failure")
+            return replace(source, destination, **kwargs)
+
+        with patch("memkb.kb_store.os.replace", fail_publication):
+            self.assert_kb_error("KB_DEGRADED", reindex)
+        self.assertEqual(before, self.indexed_rows())
+        self.assertEqual(before_persistent, snapshot_paths(*persistent))
+        self.assertEqual({"note_count": 1}, reindex())
+        self.assertEqual("Disk summary", self.indexed_rows()[0][0]["summary"])
+        self.assertEqual(before_persistent, snapshot_paths(*persistent))
+
+    def test_date_order_compares_instants_and_uses_path_for_ties(self):
+        self.note("10-research/retired.md", "id: retired\nstatus: deprecated", "Archived material.")
+        dates = {
+            "a": "2026-12-22T07:00:00+08:00",
+            "b": "2026-12-21T18:00:00-06:00",
+            "c": "2026-12-22T00:00:00Z",
+            "z": "2026-12-22",
+        }
+        for nickname, date in dates.items():
+            self.note(
+                f"10-research/{nickname}.md",
+                f"id: {nickname}\ntitle: Matching replacement\nsupersedes: retired\nupdated_at: {date}",
+            )
+        target_order = ["b", "c", "z", "a"]
+        search = kb_search(query="replacement")["results"]
+        self.assertEqual(target_order, [item["target"] for item in search])
+        self.assertEqual([dates[target] for target in target_order], [item["updated_at"] for item in search])
+        recent = kb_map()["types"]["research"]["recent"]
+        self.assertEqual(target_order, [item["target"] for item in recent])
+        old, = kb_search(query="Archived", include_deprecated=True)["results"]
+        self.assertEqual("b", old["superseded_by"]["target"])
+        self.assertEqual("b", kb_read(target="retired", allow_deprecated=True)["superseded_by"]["target"])

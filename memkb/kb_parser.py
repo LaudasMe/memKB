@@ -456,3 +456,72 @@ def inspect_relationships(notes: Iterable[Note]) -> Tuple[Note, ...]:
             note = replace(note, anomalies=anomalies, has_duplicate_id=duplicate)
         result.append(note)
     return tuple(result)
+
+
+_ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_SETEXT_UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_MARKDOWN_LIST_MARKER = re.compile(r" {0,3}(?:[-+*]|\d+[.)])(?:[ \t]+|$)")
+
+
+def markdown_sections(body: str, title: str) -> Tuple[list, list]:
+    """Return heading names and matching source sections, preserving line endings."""
+    lines = body.splitlines(keepends=True)
+    headings = []
+    fence = None
+    in_comment = False
+    paragraph_start = None
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        if in_comment:
+            in_comment = "-->" not in line
+            continue
+        marker = _FENCE.fullmatch(line)
+        if fence is not None:
+            if (
+                marker and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence) and not marker[2].strip()
+            ):
+                fence = None
+            continue
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+            paragraph_start = None
+            continue
+        if "<!--" in line and not line.startswith(("    ", "\t")):
+            visible, _, rest = line.partition("<!--")
+            while "-->" in rest:
+                _, _, tail = rest.partition("-->")
+                prefix, opener, rest = tail.partition("<!--")
+                visible += prefix
+                if not opener:
+                    break
+            else:
+                in_comment = True
+            line = visible
+        heading = _ATX_HEADING.fullmatch(line)
+        underline = _SETEXT_UNDERLINE.fullmatch(line)
+        if heading:
+            text = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", heading[2] or "").strip()
+            headings.append((index, len(heading[1]), text))
+            paragraph_start = None
+        elif underline and paragraph_start is not None:
+            text = " ".join(piece.strip() for piece in lines[paragraph_start:index])
+            headings.append((paragraph_start, 1 if underline[1][0] == "=" else 2, text))
+            paragraph_start = None
+        elif not line.strip() or line.startswith(("    ", "\t")) or (
+            line.lstrip().startswith((">", "<")) or _MARKDOWN_LIST_MARKER.match(line)
+        ):
+            paragraph_start = None
+        elif paragraph_start is None:
+            paragraph_start = index
+
+    sections = []
+    for position, (start, level, heading) in enumerate(headings):
+        if heading == title:
+            end = next(
+                (offset for offset, next_level, _ in headings[position + 1:] if next_level <= level),
+                len(lines),
+            )
+            sections.append("".join(lines[start:end]))
+    return [heading for _, _, heading in headings], sections
