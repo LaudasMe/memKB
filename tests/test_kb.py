@@ -1,5 +1,6 @@
 """Vault classification, search, synchronization and live reading acceptance tests."""
 
+import json
 import os
 import sqlite3
 import sys
@@ -10,9 +11,11 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
+from uuid import UUID
 
-from helpers import isolated_workspace, snapshot_paths
-from memkb import db, kb_store
+from helpers import REPO, isolated_workspace, snapshot_paths
+from memkb import db, kb_draft, kb_store
+from memkb.kb_draft import DRAFT_DATABASE, kb_write_draft
 from memkb.kb_parser import classify_note, inspect_relationships, parse_frontmatter
 from memkb.kb_store import (
     INDEX_DATABASE, diagnose_index, diagnose_vault, kb_map, kb_read, kb_search, read_note,
@@ -858,3 +861,421 @@ os._exit(0)
         old, = kb_search(query="Archived", include_deprecated=True)["results"]
         self.assertEqual("b", old["superseded_by"]["target"])
         self.assertEqual("b", kb_read(target="retired", allow_deprecated=True)["superseded_by"]["target"])
+
+    def draft_args(self, request_id="draft-one", **changes):
+        return {
+            "request_id": request_id, "title": "并发草稿标题", "doc_type": "research",
+            "summary": "Summary of the research", "body_md": "Only the complete draft appears.\n",
+            "tags": ["SQLite", "记忆"], "source_note": "Based on a local experiment", **changes,
+        }
+
+    def draft_child(self, arguments, injection=""):
+        script = """
+import json
+import os
+import stat
+import sys
+sys.path.insert(0, sys.argv[1])
+from memkb import kb_draft
+""" + injection + """
+print(json.dumps(kb_draft.kb_write_draft(**json.loads(sys.argv[2]))))
+"""
+        return self.workspace.run(
+            [sys.executable, "-I", "-B", "-c", script, str(REPO), json.dumps(arguments)]
+        )
+
+    def draft_rows(self):
+        rows, = db.read_snapshot(
+            self.workspace.state, DRAFT_DATABASE,
+            (("SELECT * FROM draft_idempotency ORDER BY request_id", ()),),
+        )
+        return rows
+
+    def test_at_08_safe_draft_names_and_stable_ids(self):
+        existing = self.note("40-concepts/other.md", "id: kb-20261222-111111")
+        arguments = self.draft_args(
+            title='../"标题" #, 🐈', summary="A: B\n---\n🔎", tags=['"quoted"', "comma, tag"],
+            sources=["RFC 9110 — https://www.rfc-editor.org/rfc/rfc9110.html"], source_note=None,
+        )
+        uuids = [
+            UUID("11111100-0000-4000-8000-000000000000"),
+            UUID("22222200-0000-4000-8000-000000000000"),
+        ]
+        with patch.object(kb_draft, "_now", return_value="2026-12-22T12:00:00Z"), patch.object(
+            kb_draft, "uuid4", side_effect=uuids
+        ):
+            first = kb_write_draft(**arguments)
+        self.assertEqual("kb-20261222-222222", first["note_id"])
+        path = self.workspace.vault / first["rel_path"]
+        self.assertEqual(path, self.workspace.vault / "00-inbox/2026-12-22-标题.md")
+        parsed = parse_frontmatter(path.read_text())
+        self.assertIsNone(parsed.parse_error)
+        self.assertEqual(arguments["title"], parsed.fields["title"])
+        self.assertEqual(arguments["summary"], parsed.fields["summary"])
+        self.assertEqual(tuple(arguments["tags"]), parsed.fields["tags"])
+        self.assertEqual(tuple(arguments["sources"]), parsed.fields["sources"])
+        self.assertEqual("draft", parsed.fields["status"])
+        self.assertEqual(arguments["body_md"], parsed.body)
+        self.assertTrue(first["saved"])
+        self.assertTrue(first["indexed"])
+        self.assertEqual([], kb_search(query="complete")["results"])
+        draft, = kb_search(query="complete", include_drafts=True)["results"]
+        self.assertEqual(first["note_id"], draft["target"])
+
+        formal = path.rename(self.workspace.vault / "10-research/approved.md")
+        formal.write_text(formal.read_text().replace('status: "draft"', 'status: "verified"'))
+        before = snapshot_paths(existing, formal)
+        with patch.object(kb_draft, "_now", return_value="2026-12-22T12:00:00Z"), patch.object(
+            kb_draft, "uuid4", side_effect=[
+                uuids[-1], UUID("33333300-0000-4000-8000-000000000000"),
+            ]
+        ):
+            second = kb_write_draft(**dict(arguments, request_id="second"))
+        self.assertNotEqual(first["note_id"], second["note_id"])
+        self.assertEqual(first["rel_path"], second["rel_path"])
+        self.assertEqual(first, kb_write_draft(**arguments))
+        self.assertEqual(before, snapshot_paths(existing, formal))
+        duplicate = self.note("10-research/copied.md", f"id: {first['note_id']}\nstatus: verified")
+        details = self.assert_kb_error("DUPLICATE_NOTE_ID", kb_read, target=first["note_id"])
+        self.assertEqual(["10-research/approved.md", "10-research/copied.md"], details["paths"])
+        self.assertTrue(duplicate.exists())
+
+    def test_draft_validation_rejects_missing_and_unredacted_values(self):
+        before = snapshot_paths(self.workspace.state, self.workspace.vault, *self.workspace.external_paths)
+        cases = (
+            {"request_id": False}, {"title": " "}, {"title": "\ud800"}, {"doc_type": []},
+            {"doc_type": "formal"}, {"summary": "\0"}, {"body_md": 4},
+            {"tags": []}, {"tags": ["valid", False]}, {"tags": "tag"},
+            {"source_note": None}, {"sources": "public"}, {"sources": [" "]},
+            {"sources": ["https://public.example/?access_token=secret-value"]},
+            {"sources": ["-----BEGIN OPENSSH PRIVATE KEY-----"]},
+            {"sources": ["https://user:pass@public.example/manual"]},
+            {"source_note": "A note from /Users/test/private.md"},
+            {"source_note": "Copied from C:\\Users\\test\\private.md"},
+            {"sources": ["[[/Users/sample/private/path]]"]},
+            {"source_note": "See `~/sample/private/path`"},
+            {"sources": ["file:///path/to/draft"]}, {"supersedes": 2},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                self.assert_kb_error("INVALID_ARGUMENT", kb_write_draft, **dict(self.draft_args(), **changes))
+        self.assertEqual(before, snapshot_paths(self.workspace.state, self.workspace.vault, *self.workspace.external_paths))
+        receipt = kb_write_draft(**self.draft_args(source_note="Token: [redacted]"))
+        self.assertTrue(receipt["saved"])
+
+    def test_at_10_concurrent_processes_share_idempotency_and_suffix_collisions(self):
+        arguments = [self.draft_args(f"request-{number}") for number in (1, 1, 2, 2, 3, 3)]
+        external_before = snapshot_paths(*self.workspace.external_paths)
+        with ThreadPoolExecutor(max_workers=len(arguments)) as pool:
+            futures = [pool.submit(self.draft_child, arg) for arg in arguments]
+            results = [future.result(timeout=30) for future in futures]
+        for result in results:
+            self.assertEqual(0, result.returncode, result.stderr)
+        first, replay_first, second, replay_second, third, replay_third = [
+            json.loads(result.stdout) for result in results
+        ]
+        self.assertEqual((first, second, third), (replay_first, replay_second, replay_third))
+        self.assertEqual(3, len({entry["note_id"] for entry in (first, second, third)}))
+        names = [Path(entry["rel_path"]).stem for entry in (first, second, third)]
+        base = min(names, key=len)
+        self.assertEqual({base, f"{base}-2", f"{base}-3"}, set(names))
+        inbox = self.workspace.vault / "00-inbox"
+        self.assertEqual(3, len(list(inbox.glob("*.md"))))
+        self.assertEqual([], list(inbox.glob("*.tmp")))
+        self.assertEqual(["WRITTEN"] * 3, [row["write_state"] for row in self.draft_rows()])
+        self.assert_kb_error(
+            "IDEMPOTENCY_CONFLICT", kb_write_draft, **dict(arguments[0], title="Changed title"),
+        )
+        self.assertEqual(external_before, snapshot_paths(*self.workspace.external_paths))
+
+    def test_at_10_retries_after_crash_with_incomplete_temporary_file(self):
+        arguments = self.draft_args()
+        child = self.draft_child(arguments, """
+def interrupt_fsync(descriptor):
+    if stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.ftruncate(descriptor, 5)
+        os._exit(61)
+    raise AssertionError("Expected to interrupt writing the staging file")
+os.fsync = interrupt_fsync
+""")
+        self.assertEqual(61, child.returncode, child.stderr)
+        row, = self.draft_rows()
+        self.assertEqual("PENDING_WRITE", row["write_state"])
+        inbox = self.workspace.vault / "00-inbox"
+        self.assertEqual([], list(inbox.glob("*.md")))
+        temporary, = inbox.glob("*.tmp")
+        self.assertEqual(5, temporary.stat().st_size)
+        receipt = kb_write_draft(**arguments)
+        self.assertEqual(row["note_id"], receipt["note_id"])
+        self.assertEqual(row["initial_rel_path"], receipt["rel_path"])
+        self.assertTrue(receipt["indexed"])
+        self.assertFalse(temporary.exists())
+        path, = inbox.glob("*.md")
+        self.assertEqual(arguments["body_md"], parse_frontmatter(path.read_text()).body)
+
+    def crash_draft_after_publish(self, arguments):
+        child = self.draft_child(arguments, """
+real_link = os.link
+def crash_after_publish(*args, **kwargs):
+    real_link(*args, **kwargs)
+    os._exit(62)
+os.link = crash_after_publish
+""")
+        self.assertEqual(62, child.returncode, child.stderr)
+        row, = [row for row in self.draft_rows() if row["request_id"] == arguments["request_id"]]
+        self.assertEqual("PENDING_WRITE", row["write_state"])
+        return row
+
+    def test_at_10_recovers_moved_draft_only_after_complete_scan(self):
+        arguments = self.draft_args()
+        row = self.crash_draft_after_publish(arguments)
+        original = self.workspace.vault / row["initial_rel_path"]
+        formal = original.rename(self.workspace.vault / "10-research/moved.md")
+        # Obsidian can rewrite a note atomically as it changes Frontmatter and body.
+        edited = formal.read_text().replace('status: "draft"', 'status: "verified"')
+        edit = formal.with_name("edited.md")
+        edit.write_text(edited.replace(arguments["body_md"], "Revised contents"))
+        edit.replace(formal)
+
+        real_scandir = os.scandir
+        before = snapshot_paths(self.workspace.vault)
+        for directory in ("00-inbox", "40-concepts"):
+            blocked = (self.workspace.vault / directory).stat()
+
+            def fail_scan(descriptor):
+                if os.path.samestat(os.fstat(descriptor), blocked):
+                    raise PermissionError("Enumeration failed")
+                return real_scandir(descriptor)
+
+            with self.subTest(directory=directory), patch.object(kb_store.os, "scandir", fail_scan):
+                self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **arguments)
+            self.assertEqual(before, snapshot_paths(self.workspace.vault))
+            self.assertEqual([row], self.draft_rows())
+
+        receipt = kb_write_draft(**arguments)
+        self.assertEqual(row["note_id"], receipt["note_id"])
+        self.assertEqual("10-research/moved.md", receipt["rel_path"])
+        self.assertTrue(receipt["indexed"])
+        self.assertFalse(original.exists())
+        self.assertEqual([], list(original.parent.glob("*.tmp")))
+        self.assertEqual("Revised contents", parse_frontmatter(formal.read_text()).body)
+        completed, = self.draft_rows()
+        self.assertEqual("WRITTEN", completed["write_state"])
+        self.assertEqual(receipt, json.loads(completed["response_json"]))
+        self.assertEqual(row["initial_rel_path"], completed["initial_rel_path"])
+
+    def test_at_10_published_receipt_replays_through_index_failure_and_rebuild(self):
+        arguments = self.draft_args()
+        with patch.object(kb_store, "sync_index", side_effect=MemKBError("KB_DEGRADED", "index failed")):
+            receipt = kb_write_draft(**arguments)
+        self.assertTrue(receipt["saved"])
+        self.assertFalse(receipt["indexed"])
+        self.assertIn("KB_DEGRADED", receipt["warning"])
+        row, = self.draft_rows()
+        self.assertEqual("WRITTEN", row["write_state"])
+        self.assertEqual(0, row["indexed"])
+        self.assertEqual(receipt, json.loads(row["response_json"]))
+        cache = self.workspace.state / INDEX_DATABASE
+        cache.write_bytes(b"corrupt index")
+        self.assertEqual(receipt, kb_write_draft(**arguments))
+        self.assert_kb_error("KB_DEGRADED", kb_write_draft, **dict(arguments, request_id="different"))
+        self.assertEqual([row], self.draft_rows())
+        self.assertEqual(1, len(list((self.workspace.vault / "00-inbox").glob("*.md"))))
+
+        cache.unlink()
+        self.assertEqual({"note_count": 1}, reindex())
+        self.assertEqual(receipt, kb_write_draft(**arguments))
+        self.assertEqual([row], self.draft_rows())
+        self.workspace.vault.rename(self.workspace.root / "temporarily-offline")
+        self.assertEqual(receipt, kb_write_draft(**arguments))
+        self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **dict(arguments, request_id="offline"))
+
+    def test_draft_inbox_and_target_links_are_rejected(self):
+        workspace = self.workspace
+        inbox = workspace.vault / "00-inbox"
+        original = inbox.rename(workspace.vault / "original-inbox")
+        formal = self.note("10-research/untouched.md", "id: untouched")
+        with patch.object(kb_draft, "_now", return_value="2026-12-22T12:00:00Z"):
+            for destination in (formal.parent, workspace.home):
+                inbox.symlink_to(destination, target_is_directory=True)
+                before = snapshot_paths(formal, workspace.home)
+                self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_write_draft, **self.draft_args())
+                self.assertEqual(before, snapshot_paths(formal, workspace.home))
+                inbox.unlink()
+            original.rename(inbox)
+            linked_target = inbox / "2026-12-22-并发草稿标题.md"
+            for destination in (formal, workspace.home / "untouched.md"):
+                linked_target.symlink_to(destination)
+                before = snapshot_paths(formal, linked_target, workspace.home)
+                self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_write_draft, **self.draft_args())
+                self.assertEqual(before, snapshot_paths(formal, linked_target, workspace.home))
+                linked_target.unlink()
+        self.assertFalse((workspace.state / DRAFT_DATABASE).exists())
+
+    def test_draft_rechecks_directory_inode_after_staging_write(self):
+        inbox = self.workspace.vault / "00-inbox"
+        relocated = self.workspace.vault / "relocated-inbox"
+        formal = self.workspace.vault / "10-research"
+        before = snapshot_paths(formal)
+        fsync = os.fsync
+
+        def swap_inbox(descriptor):
+            fsync(descriptor)
+            inbox.rename(relocated)
+            inbox.symlink_to(formal, target_is_directory=True)
+
+        with patch.object(kb_draft.os, "fsync", swap_inbox):
+            self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_write_draft, **self.draft_args())
+        self.assertEqual(before, snapshot_paths(formal))
+        self.assertEqual({".gitkeep"}, {entry.name for entry in relocated.iterdir()})
+        row, = self.draft_rows()
+        self.assertEqual("PENDING_WRITE", row["write_state"])
+        inbox.unlink()
+        relocated.rename(inbox)
+        receipt = kb_write_draft(**self.draft_args())
+        self.assertEqual(row["note_id"], receipt["note_id"])
+
+    def test_draft_never_overwrites_a_racing_regular_file(self):
+        inbox = self.workspace.vault / "00-inbox"
+        real_link = os.link
+        racing_path = None
+
+        def race(*args, **kwargs):
+            nonlocal racing_path
+            if racing_path is None:
+                racing_path = inbox / args[1]
+                racing_path.write_text("User wrote this note while a draft was being staged.")
+            return real_link(*args, **kwargs)
+
+        with patch.object(kb_draft.os, "link", race):
+            receipt = kb_write_draft(**self.draft_args())
+        self.assertEqual("User wrote this note while a draft was being staged.", racing_path.read_text())
+        self.assertEqual(f"00-inbox/{racing_path.stem}-2.md", receipt["rel_path"])
+        row, = self.draft_rows()
+        self.assertEqual(receipt["rel_path"], row["initial_rel_path"])
+
+    def test_draft_recovery_rejects_notes_moved_behind_the_scan(self):
+        vault = self.workspace.vault
+        for directory in ("10-research", "20-decisions"):
+            with self.subTest(directory=directory):
+                arguments = self.draft_args(directory)
+                row = self.crash_draft_after_publish(arguments)
+                original = vault / row["initial_rel_path"]
+                later = original.rename(vault / "40-concepts" / f"{directory}.md")
+                earlier_dir = vault / directory
+                formerly_absent = directory == "20-decisions"
+                if formerly_absent:
+                    earlier_dir.rename(self.workspace.root / "temporarily-absent-dir")
+                moved = earlier_dir / f"{directory}.md"
+                original_bytes = later.read_bytes()
+                real_scandir = os.scandir
+                later_directory = later.parent.stat()
+                moved_during_scan = False
+
+                def move_before_scanning_later(descriptor):
+                    nonlocal moved_during_scan
+                    if os.path.samestat(os.fstat(descriptor), later_directory):
+                        earlier_dir.mkdir(exist_ok=True)
+                        later.rename(moved)
+                        moved_during_scan = True
+                    return real_scandir(descriptor)
+
+                rows = self.draft_rows()
+                with patch.object(kb_store.os, "scandir", move_before_scanning_later):
+                    self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **arguments)
+                self.assertTrue(moved_during_scan)
+                self.assertEqual(original_bytes, moved.read_bytes())
+                self.assertEqual(rows, self.draft_rows())
+                self.assertEqual([], list(original.parent.glob("*.md")))
+
+                receipt = kb_write_draft(**arguments)
+                self.assertEqual(row["note_id"], receipt["note_id"])
+                self.assertEqual(moved.relative_to(vault).as_posix(), receipt["rel_path"])
+
+    def test_draft_recovery_of_moved_note_does_not_require_inbox(self):
+        arguments = self.draft_args()
+        row = self.crash_draft_after_publish(arguments)
+        original = self.workspace.vault / row["initial_rel_path"]
+        formal = original.rename(self.workspace.vault / "10-research/already-saved.md")
+        original.parent.rename(self.workspace.root / "temporarily-offline-inbox")
+        before = snapshot_paths(self.workspace.vault)
+
+        receipt = kb_write_draft(**arguments)
+        self.assertTrue(receipt["saved"])
+        self.assertTrue(receipt["indexed"])
+        self.assertEqual(row["note_id"], receipt["note_id"])
+        self.assertEqual("10-research/already-saved.md", receipt["rel_path"])
+        self.assertEqual(before, snapshot_paths(self.workspace.vault))
+        self.assertTrue(formal.is_file())
+        self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **dict(arguments, request_id="new"))
+
+    def test_draft_recovery_leaves_incomplete_matching_note_pending(self):
+        arguments = self.draft_args()
+        row = self.crash_draft_after_publish(arguments)
+        original = self.workspace.vault / row["initial_rel_path"]
+        formal = original.rename(self.workspace.vault / "10-research/incomplete.md")
+        complete = formal.read_text()
+        for incomplete in (
+            f"---\nid: {row['note_id']}\n---\n",
+            complete.removesuffix(arguments["body_md"]),
+            f'---\nid: "{row["note_id"]}"\ntitle: "unterminated',
+        ):
+            with self.subTest(contents=incomplete):
+                formal.write_text(incomplete)
+                before = snapshot_paths(self.workspace.vault)
+                self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **arguments)
+                self.assertEqual([row], self.draft_rows())
+                self.assertEqual(before, snapshot_paths(self.workspace.vault))
+        formal.write_text(complete)
+        self.assertEqual(row["note_id"], kb_write_draft(**arguments)["note_id"])
+
+    def test_draft_replacement_at_staging_path_is_preserved_on_failure_and_retry(self):
+        inbox = self.workspace.vault / "00-inbox"
+        fsync = os.fsync
+
+        def replace_staging(descriptor):
+            fsync(descriptor)
+            staged, = inbox.glob("*.tmp")
+            replacement = inbox / ".replacement"
+            replacement.write_text("Unrelated file contents")
+            replacement.replace(staged)
+
+        arguments = self.draft_args()
+        with patch.object(kb_draft.os, "fsync", replace_staging):
+            self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_write_draft, **arguments)
+        row, = self.draft_rows()
+        staging = json.loads(row["response_json"])["staging"]["name"]
+        replacement = inbox / staging
+        self.assertEqual("Unrelated file contents", replacement.read_text())
+        self.assertEqual([], list(inbox.glob("*.md")))
+
+        token = staging.removeprefix(".memkb-draft-").removesuffix(".tmp")
+        before = snapshot_paths(replacement)
+        with patch.object(kb_draft, "token_hex", side_effect=[token, "ab" * 16]):
+            receipt = kb_write_draft(**arguments)
+        self.assertEqual(row["note_id"], receipt["note_id"])
+        self.assertEqual(before, snapshot_paths(replacement))
+        draft, = inbox.glob("*.md")
+        self.assertEqual(arguments["body_md"], parse_frontmatter(draft.read_text()).body)
+
+    def test_draft_preflight_rejects_an_invalid_existing_sync_lock(self):
+        arguments = self.draft_args()
+        receipt = kb_write_draft(**arguments)
+        lock = self.workspace.state / ".kb_sync.lock"
+        lock.unlink()
+        lock.mkdir()
+        before = snapshot_paths(self.workspace.state, self.workspace.vault)
+
+        self.assertEqual(receipt, kb_write_draft(**arguments))
+        self.assert_kb_error("PATH_BOUNDARY_VIOLATION", kb_write_draft, **dict(arguments, request_id="new"))
+        self.assertEqual(before, snapshot_paths(self.workspace.state, self.workspace.vault))
+
+    def test_draft_conflict_precedes_source_business_validation(self):
+        arguments = self.draft_args()
+        receipt = kb_write_draft(**arguments)
+        before = snapshot_paths(self.workspace.state, self.workspace.vault)
+
+        self.assert_kb_error("IDEMPOTENCY_CONFLICT", kb_write_draft, **dict(arguments, source_note=None))
+        self.assert_kb_error("INVALID_ARGUMENT", kb_write_draft, **dict(arguments, source_note=False))
+        self.assertEqual(receipt, kb_write_draft(**arguments))
+        self.assertEqual(before, snapshot_paths(self.workspace.state, self.workspace.vault))
