@@ -93,14 +93,14 @@ class WorkspaceFixture:
     def external_paths(self):
         return (self.bin, self.skill, *self.hosts.values())
 
-    def run(self, arguments, *, env=None, cwd=None):
+    def run(self, arguments, *, env=None, cwd=None, timeout=30):
         return subprocess.run(
             arguments,
             cwd=cwd if cwd is not None else self.working_directory,
             env=self.env if env is None else env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
         )
 
     def git(self, *arguments):
