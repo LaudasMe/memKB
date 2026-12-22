@@ -19,12 +19,12 @@ _WRITE_CHILD = """
 import json
 import sys
 sys.path.insert(0, sys.argv[1])
-from memkb.pref_store import MemKBError, pref_upsert_direct
+from memkb import pref_store
 print("ready", flush=True)
 sys.stdin.readline()
 try:
-    print(json.dumps(pref_upsert_direct(**json.loads(sys.argv[2]))))
-except MemKBError as error:
+    print(json.dumps(getattr(pref_store, sys.argv[2])(**json.loads(sys.argv[3]))))
+except pref_store.MemKBError as error:
     print(json.dumps({"code": error.code, "message": str(error), "details": error.details}))
 """
 
@@ -79,6 +79,17 @@ class PreferenceTests(unittest.TestCase):
             "resolved_by_client": "agy", **fields,
         })
 
+    def revoke(self, request_id, preference, **fields):
+        return pref_store.pref_revoke(**{
+            "request_id": request_id, "pref_id": preference["pref_id"],
+            "expected_version": preference["version"], "source_client": "dsh", **fields,
+        })
+
+    def retire_renamed_preference(self):
+        original = self.upsert("original", "旧表述。")
+        renamed = self.upsert("renamed", "撤销时的表述。", pref_id=original["pref_id"], expected_version=1)
+        return self.revoke("retire", renamed)
+
     def preference_state(self):
         tables = {
             "shared_preferences": "pref_id", "preference_statement_history": "id",
@@ -90,21 +101,22 @@ class PreferenceTests(unittest.TestCase):
         )
         return business_rows, snapshot_paths(self.view)
 
-    def read_without_scratch(self):
+    def read_without_scratch(self, **fields):
         before = snapshot_paths(self.fixture.root)
         failure = AssertionError("Preference reads must not allocate scratch files")
         with patch.object(db, "TemporaryDirectory", create=True, side_effect=failure):
             with patch("tempfile.TemporaryDirectory", side_effect=failure):
-                result = pref_store.pref_read(render_markdown=True)
+                result = pref_store.pref_read(render_markdown=True, **fields)
         self.assertEqual(before, snapshot_paths(self.fixture.root))
         return result
 
-    def compete(self, *payloads):
+    def compete(self, *payloads, operation="pref_upsert_direct"):
         processes = []
         try:
             for payload in payloads:
                 processes.append(subprocess.Popen(
-                    [sys.executable, "-I", "-B", "-c", _WRITE_CHILD, str(REPO), json.dumps(payload)],
+                    [sys.executable, "-I", "-B", "-c", _WRITE_CHILD,
+                     str(REPO), operation, json.dumps(payload)],
                     cwd=self.fixture.working_directory,
                     env=self.fixture.env,
                     stdin=subprocess.PIPE,
@@ -339,6 +351,297 @@ class PreferenceTests(unittest.TestCase):
             },
         )
         self.assertEqual(before, self.preference_state())
+
+    def test_at_03_revoke_supersedes_only_pending_matches_and_replays_original_receipt(self):
+        original = self.upsert("original", "旧表达。")
+        renamed = self.upsert("renamed", "当前表达", pref_id=original["pref_id"], expected_version=1)
+        other = self.upsert("other", "另一个正式偏好")
+        historical = self.append("historical", "旧表达！", related_pref_id=other["pref_id"])
+        current = self.append("current", "当前表达。")
+        linked = self.append("linked", "两条候选同文", related_pref_id=original["pref_id"])
+        unlinked = self.append("unlinked", "两条候选同文", related_pref_id=other["pref_id"])
+        closed = self.append("closed", "别的相关建议", related_pref_id=original["pref_id"])
+        self.decide("reject", closed, "REJECT")
+
+        receipt = self.revoke("revoke", renamed, reason="用户撤回")
+        self.assertEqual((original["pref_id"], 3, "REVOKED", 3), (
+            receipt["pref_id"], receipt["version"], receipt["status"], receipt["superseded_candidate_count"],
+        ))
+        self.assertEqual([(3, "REVOKED", receipt["revoked_at"])], self.rows(
+            "SELECT version, status, revoked_at FROM shared_preferences WHERE pref_id = ?", (original["pref_id"],),
+        ))
+        candidates = {candidate_id: values for candidate_id, *values in self.rows(
+            """SELECT candidate_id, status, version, resolved_by_client, resolved_at, resolution_note
+               FROM preference_candidates"""
+        )}
+        for match in (historical, current, linked):
+            self.assertEqual(["SUPERSEDED", 2, "dsh", receipt["revoked_at"], "用户撤回"],
+                             candidates[match["candidate_id"]])
+        self.assertEqual(["PENDING", 1, None, None, None], candidates[unlinked["candidate_id"]])
+        self.assertEqual(["REJECTED", 2], candidates[closed["candidate_id"]][:2])
+        self.assertEqual([(4, 4)], self.rows("SELECT last_commit_seq, last_rendered_seq FROM view_sync_meta"))
+        self.assertNotIn("当前表达", self.view.read_text(encoding="utf-8"))
+
+        before = self.preference_state()
+        self.assertEqual({**receipt, "code": "ALREADY_APPLIED"}, self.revoke("revoke", renamed, reason="用户撤回"))
+        self.assert_pref_error("IDEMPOTENCY_CONFLICT", self.revoke, "revoke", renamed, reason="改理由")
+        self.assert_pref_error("VERSION_CONFLICT", self.revoke, "stale-revoke", renamed)
+        self.assert_pref_error("PREFERENCE_NOT_ACTIVE", self.revoke, "new-revoke", receipt)
+        self.assertEqual(before, self.preference_state())
+
+        restored = self.upsert("restore", "旧表达。", confirm_revoked_pref_id=receipt["pref_id"],
+                               confirm_revoked_version=receipt["version"])
+        before = self.preference_state()
+        self.assertEqual(4, restored["version"])
+        self.assertEqual({**receipt, "code": "ALREADY_APPLIED"}, self.revoke("revoke", renamed, reason="用户撤回"))
+        self.assertEqual(before, self.preference_state())
+
+    def test_at_03_revoke_and_candidate_invalidation_roll_back_together(self):
+        original = self.upsert("original", "撤销目标")
+        self.append("linked", "撤销目标")
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            connection.execute("""CREATE TRIGGER fail_candidate_update BEFORE UPDATE ON preference_candidates
+                BEGIN SELECT RAISE(ABORT, 'test candidate update failure'); END""")
+        before = self.preference_state()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "test candidate update failure"):
+            self.revoke("failed-revoke", original)
+        self.assertEqual(before, self.preference_state())
+        self.assertEqual([], self.rows("SELECT request_id FROM idempotency_keys WHERE request_id = 'failed-revoke'"))
+
+    def test_at_03_concurrent_revocations_check_the_live_version_and_apply_once(self):
+        preference = self.upsert("create", "并发撤销")
+        candidate = self.append("candidate", "并发撤销。")
+        results = self.compete(*(
+            {"request_id": f"revoke-{client}", "pref_id": preference["pref_id"],
+             "expected_version": 1, "source_client": client}
+            for client in ("agy", "dsh", "codex")
+        ), operation="pref_revoke")
+        applied, = [result for result in results if result.get("saved")]
+        self.assertEqual((2, 1), (applied["version"], applied["superseded_candidate_count"]))
+        self.assertEqual(["VERSION_CONFLICT", "VERSION_CONFLICT"], [
+            result["code"] for result in results if "code" in result
+        ])
+        self.assertEqual([(2, "SUPERSEDED")], self.rows(
+            "SELECT version, status FROM preference_candidates WHERE candidate_id = ?", (candidate["candidate_id"],),
+        ))
+        self.assertEqual([(2, 2)], self.rows("SELECT last_commit_seq, last_rendered_seq FROM view_sync_meta"))
+
+    def test_at_03_explicit_history_query_is_disk_write_free_and_reports_verbatim_matches(self):
+        self.assertEqual([], self.read_without_scratch(include_revoked_matches_for=["旧表述"])["revoked_matches"])
+        revoked = self.retire_renamed_preference()
+        live = self.upsert("live", "保留的偏好")
+        ordinary = self.read_without_scratch()
+        self.assertNotIn("revoked_matches", ordinary)
+        self.assertNotIn("撤销时的表述", ordinary["markdown"])
+        self.assertEqual([live["pref_id"]], [row["pref_id"] for row in ordinary["preferences"]])
+        requested = self.read_without_scratch(
+            include_revoked_matches_for=[" 旧表述！ ", "撤销时的表述", "旧表述", "保留的偏好", "无匹配"],
+        )
+        self.assertEqual({**ordinary, "revoked_matches": [
+            {"pref_id": revoked["pref_id"], "version": revoked["version"], "revoked_at": revoked["revoked_at"],
+             "matched_statement": statement} for statement in ("旧表述。", "撤销时的表述。")
+        ]}, requested)
+        self.assertEqual({**ordinary, "revoked_matches": []}, self.read_without_scratch(include_revoked_matches_for=[]))
+        before = snapshot_paths(self.fixture.root)
+        for value in ("旧表述", ("旧表述",), [True], [""], ["。！"], ["\ud800"], ["旧表述", {}]):
+            self.assert_pref_error("INVALID_ARGUMENT", pref_store.pref_read, include_revoked_matches_for=value)
+        self.assertEqual(before, snapshot_paths(self.fixture.root))
+        self.assertFalse(self.fixture.vault.exists())
+
+    def assert_confirmation_pair_receipts(self, submit, revoked):
+        confirmation = {"confirm_revoked_pref_id": revoked["pref_id"], "confirm_revoked_version": revoked["version"]}
+        stale = {**confirmation, "confirm_revoked_version": revoked["version"] - 1}
+        before = self.preference_state()
+        conflict = self.assert_pref_error("VERSION_CONFLICT", submit, "pair-conflict", **stale)
+        rejections = {}
+        for field, value in confirmation.items():
+            partial = {field: value}
+            request_id = f"partial-{field}"
+            rejections[field] = self.assert_pref_error("INVALID_ARGUMENT", submit, request_id, **partial)
+            self.assertEqual([("REJECTED",)], self.rows(
+                "SELECT outcome_status FROM idempotency_keys WHERE request_id = ?", (request_id,),
+            ))
+            self.assert_pref_error("IDEMPOTENCY_CONFLICT", submit, request_id, **confirmation)
+            self.assert_pref_error("IDEMPOTENCY_CONFLICT", submit, "pair-conflict", **{field: stale[field]})
+        for field, value in (("confirm_revoked_pref_id", 2), ("confirm_revoked_version", True)):
+            self.assert_pref_error("INVALID_ARGUMENT", submit, "malformed-pair", **{**confirmation, field: value})
+        self.assertEqual([], self.rows("SELECT request_id FROM idempotency_keys WHERE request_id = 'malformed-pair'"))
+        self.assertEqual(before, self.preference_state())
+
+        applied = submit("complete-pair", **confirmation)
+        before = self.preference_state()
+        self.assertEqual(applied, submit("complete-pair", **confirmation))
+        self.assertEqual(conflict.details, self.assert_pref_error(
+            "VERSION_CONFLICT", submit, "pair-conflict", **stale,
+        ).details)
+        for field, value in confirmation.items():
+            partial = {field: value}
+            self.assert_pref_error("IDEMPOTENCY_CONFLICT", submit, "complete-pair", **partial)
+            replay = self.assert_pref_error("INVALID_ARGUMENT", submit, f"partial-{field}", **partial)
+            self.assertEqual(str(rejections[field]), str(replay))
+        self.assertEqual(before, self.preference_state())
+
+    def test_at_03_direct_partial_confirmation_participates_in_durable_receipts(self):
+        revoked = self.retire_renamed_preference()
+
+        def submit(request_id, **fields):
+            return self.upsert(request_id, "旧表述。", **fields)
+
+        self.assert_confirmation_pair_receipts(submit, revoked)
+
+    def test_at_03_candidate_partial_confirmation_participates_in_durable_receipts(self):
+        revoked = self.retire_renamed_preference()
+        candidate = self.append("candidate", "旧表述。")
+
+        def submit(request_id, **fields):
+            return self.decide(request_id, candidate, user_confirmation_note="确认恢复。", **fields)
+
+        self.assert_confirmation_pair_receipts(submit, revoked)
+
+    def test_at_03_direct_restoration_requires_matching_id_and_version(self):
+        revoked = self.retire_renamed_preference()
+        pref_id = revoked["pref_id"]
+        before = self.preference_state()
+        for request, code, fields in (
+            ("unconfirmed", "REVOKED_MATCH_REQUIRES_CONFIRMATION", {}),
+            ("id-only", "INVALID_ARGUMENT", {"confirm_revoked_pref_id": pref_id}),
+            ("wrong-id", "REVOKED_MATCH_REQUIRES_CONFIRMATION",
+             {"confirm_revoked_pref_id": "pref_wrong", "confirm_revoked_version": 3}),
+            ("stale", "VERSION_CONFLICT", {"confirm_revoked_pref_id": pref_id, "confirm_revoked_version": 2}),
+        ):
+            with self.subTest(request=request):
+                self.assert_pref_error(code, self.upsert, request, "旧表述！", **fields)
+                self.assertEqual(before, self.preference_state())
+        confirmation = {"confirm_revoked_pref_id": pref_id, "confirm_revoked_version": 3,
+                        "source_quote": "用户亲口确认", "confirmation_note": "恢复这条旧偏好"}
+        self.assert_pref_error("IDEMPOTENCY_CONFLICT", self.upsert, "unconfirmed", "旧表述！", **confirmation)
+        restored = self.upsert("restore", "旧表述！", **confirmation)
+        self.assertEqual((pref_id, 4, "DIRECT", "用户亲口确认", "恢复这条旧偏好"), (
+            restored["pref_id"], restored["version"], restored["origin_type"],
+            restored["source_quote"], restored["confirmation_note"],
+        ))
+        self.assertEqual([("旧表述。", 1), ("撤销时的表述。", 3)], self.rows(
+            "SELECT statement, pref_version FROM preference_statement_history ORDER BY id"
+        ))
+        self.assertEqual([(None, "ACTIVE")], self.rows("SELECT revoked_at, status FROM shared_preferences"))
+        self.assertEqual([], pref_store.pref_read(include_revoked_matches_for=["旧表述"])["revoked_matches"])
+        before = self.preference_state()
+        self.assertEqual(restored, self.upsert("restore", "旧表述！", **confirmation))
+        self.assertEqual(before, self.preference_state())
+
+    def assert_candidate_restoration(self, revoked, candidate):
+        note = {"user_confirmation_note": "同意恢复这条偏好。"}
+        pref_id = revoked["pref_id"]
+        before = self.preference_state()
+        for request, code, fields in (
+            ("unconfirmed", "REVOKED_MATCH_REQUIRES_CONFIRMATION", {}),
+            ("stale", "VERSION_CONFLICT", {"confirm_revoked_pref_id": pref_id, "confirm_revoked_version": 2}),
+            ("wrong-id", "REVOKED_MATCH_REQUIRES_CONFIRMATION",
+             {"confirm_revoked_pref_id": "pref_wrong", "confirm_revoked_version": 3}),
+        ):
+            self.assert_pref_error(code, self.decide, request, candidate, **note, **fields)
+            self.assertEqual(before, self.preference_state())
+        confirmation = {**note, "confirm_revoked_pref_id": pref_id, "confirm_revoked_version": 3}
+        receipt = self.decide("restore", candidate, **confirmation)
+        self.assertEqual((pref_id, "ACCEPTED", candidate["version"] + 1), (
+            receipt["resulting_pref_id"], receipt["status"], receipt["version"],
+        ))
+        active, = pref_store.pref_read()["preferences"]
+        self.assertEqual((pref_id, 4, "CANDIDATE_CONFIRMED", None, note["user_confirmation_note"]), (
+            active["pref_id"], active["version"], active["origin_type"], active["source_quote"],
+            active["confirmation_note"],
+        ))
+        self.assertTrue(pref_store.pref_read()["view_sync_status"]["up_to_date"])
+        before = self.preference_state()
+        self.assertEqual(receipt, self.decide("restore", candidate, **confirmation))
+        self.assert_pref_error("IDEMPOTENCY_CONFLICT", self.decide, "restore", candidate,
+                               **{**confirmation, "confirm_revoked_version": 4})
+        self.assertEqual(before, self.preference_state())
+        return active
+
+    def test_at_03_accepting_a_historical_statement_restores_the_original_id(self):
+        revoked = self.retire_renamed_preference()
+        candidate = self.append("candidate", "旧表述！")
+        self.assertEqual("旧表述！", self.assert_candidate_restoration(revoked, candidate)["statement"])
+
+    def test_at_03_accepting_a_linked_different_statement_restores_the_original_id(self):
+        revoked = self.retire_renamed_preference()
+        candidate = self.append("candidate", "与前文不同的新表述", related_pref_id=revoked["pref_id"])
+        self.assertEqual("与前文不同的新表述", self.assert_candidate_restoration(revoked, candidate)["statement"])
+
+    def test_at_03_confirmed_restoration_preserves_active_uniqueness_and_pending_candidate(self):
+        first = self.upsert("original", "后来与另一条偏好重合")
+        q = self.upsert("rename", "另一种描述", pref_id=first["pref_id"], expected_version=1)
+        p = self.upsert("active", "后来与另一条偏好重合")
+        revoked = self.revoke("revoke", q)
+        candidate = self.append("candidate", p["statement"], related_pref_id=q["pref_id"])
+        before = self.preference_state()
+        confirmation = {"confirm_revoked_pref_id": q["pref_id"], "confirm_revoked_version": revoked["version"]}
+        self.assert_pref_error("REVOKED_MATCH_REQUIRES_CONFIRMATION", self.decide, "ask", candidate,
+                               user_confirmation_note="同意。")
+        error = self.assert_pref_error("DUPLICATE_ACTIVE_PREFERENCE", self.decide, "confirm", candidate,
+                                       user_confirmation_note="确认恢复。", **confirmation)
+        self.assertEqual(p["pref_id"], error.details["pref_id"])
+        self.assert_pref_error("DUPLICATE_ACTIVE_PREFERENCE", self.upsert, "direct", p["statement"], **confirmation)
+        self.assertEqual(before, self.preference_state())
+
+        edit_candidate = self.append("new-edit", "修改目前生效的偏好", related_pref_id=p["pref_id"])
+        before = self.preference_state()
+        self.assert_pref_error(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", self.upsert, "edit", q["statement"],
+            pref_id=p["pref_id"], expected_version=p["version"], source_candidate_id=edit_candidate["candidate_id"],
+            expected_candidate_version=edit_candidate["version"], **confirmation,
+        )
+        self.assertEqual(before, self.preference_state())
+
+    def test_at_03_direct_creation_reports_active_duplicate_before_revoked_history(self):
+        original = self.upsert("original", "旧表述。")
+        renamed = self.upsert("rename", "修改后的表述", pref_id=original["pref_id"], expected_version=1)
+        active = self.upsert("active", "旧表述！")
+        revoked = self.revoke("revoke", renamed)
+        before = self.preference_state()
+        for request_id, confirmation in (
+            ("direct", {}),
+            ("confirmed", {"confirm_revoked_pref_id": revoked["pref_id"], "confirm_revoked_version": revoked["version"]}),
+        ):
+            duplicate = self.assert_pref_error(
+                "DUPLICATE_ACTIVE_PREFERENCE", self.upsert, request_id, "旧表述", **confirmation,
+            )
+            self.assertEqual(active["pref_id"], duplicate.details["pref_id"])
+            self.assertEqual(before, self.preference_state())
+
+    def test_at_03_multiple_revoked_matches_require_selection_and_honor_explicit_association(self):
+        first = self.upsert("first", "相同表述")
+        renamed = self.upsert("rename", "曾经改过的表述", pref_id=first["pref_id"], expected_version=1)
+        other = self.upsert("other", "相同表述")
+        revoked = [self.revoke("retire-first", renamed), self.revoke("retire-other", other)]
+        unrelated, intended = sorted(revoked, key=lambda result: result["pref_id"])
+        candidate = self.append("suggest", "相同表述", related_pref_id=intended["pref_id"])
+        self.assertEqual(intended["pref_id"], candidate["conflict_hints"]["revoked_pref_id"])
+        unconfirmed = self.assert_pref_error(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", self.upsert, "ambiguous", "相同表述",
+        )
+        self.assertEqual({(row["pref_id"], row["version"]) for row in revoked}, {
+            (row["pref_id"], row["version"]) for row in unconfirmed.details["revoked_matches"]
+        })
+        history = pref_store.pref_read(include_revoked_matches_for=["相同表述"])["revoked_matches"]
+        self.assertEqual({(row["pref_id"], "相同表述") for row in revoked}, {
+            (row["pref_id"], row["matched_statement"]) for row in history
+        })
+        before = self.preference_state()
+        mismatch = self.assert_pref_error(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", self.decide, "wrong-selection", candidate,
+            user_confirmation_note="确认。", confirm_revoked_pref_id=unrelated["pref_id"],
+            confirm_revoked_version=unrelated["version"],
+        )
+        self.assertEqual(intended["pref_id"], mismatch.details["pref_id"])
+        self.assertEqual(before, self.preference_state())
+        receipt = self.decide("choose", candidate, user_confirmation_note="确认。",
+                              confirm_revoked_pref_id=intended["pref_id"], confirm_revoked_version=intended["version"])
+        self.assertEqual(intended["pref_id"], receipt["resulting_pref_id"])
+        self.assertEqual([(unrelated["pref_id"], unrelated["version"])], self.rows(
+            "SELECT pref_id, version FROM shared_preferences WHERE status = 'REVOKED'"
+        ))
 
     def test_at_04_candidate_pagination_filtered_count_and_partial_review(self):
         cold = snapshot_paths(self.fixture.root)

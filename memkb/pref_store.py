@@ -61,24 +61,40 @@ _PENDING_CANDIDATES_SQL = """
     SELECT COUNT(*) AS total_pending, MIN(created_at) AS oldest_pending
     FROM preference_candidates WHERE scope = ? AND status = 'PENDING'
 """
-# A revoked match takes precedence over an active duplicate. Keep the predicate
-# identical for candidate hints and for the write transaction's recheck.
-_REVOKED_MATCH_SQL = """
+# Share the revoked match predicate between candidate hints and write-time checks.
+_MATCHING_HISTORY_SQL = """
+    h.pref_id = p.pref_id AND h.scope = c.scope
+    AND h.normalized_statement = c.normalized_statement
+"""
+_REVOKED_MATCH_SQL = f"""
     p.scope = c.scope AND p.status = 'REVOKED' AND (
         p.pref_id = c.related_pref_id OR p.normalized_statement = c.normalized_statement
         OR EXISTS (
             SELECT 1 FROM preference_statement_history AS h
-            WHERE h.pref_id = p.pref_id AND h.scope = c.scope
-              AND h.normalized_statement = c.normalized_statement
+            WHERE {_MATCHING_HISTORY_SQL}
         )
     )
+"""
+_REVOKED_STATEMENTS_SQL = f"""
+    WITH c(scope, normalized_statement, related_pref_id) AS (VALUES (?, ?, NULL)),
+    matched AS (
+        SELECT p.* FROM shared_preferences AS p, c WHERE {_REVOKED_MATCH_SQL}
+    )
+    SELECT p.pref_id, p.version, p.revoked_at, p.statement AS matched_statement
+    FROM matched AS p, c WHERE p.normalized_statement = c.normalized_statement
+    UNION
+    SELECT p.pref_id, p.version, p.revoked_at, h.statement
+    FROM matched AS p, c, preference_statement_history AS h WHERE {_MATCHING_HISTORY_SQL}
+    ORDER BY pref_id, matched_statement
 """
 _CANDIDATE_HINT_FIELDS = f"""
     (SELECT pref_id FROM shared_preferences AS p
      WHERE p.scope = c.scope AND p.normalized_statement = c.normalized_statement
        AND p.status = 'ACTIVE') AS active_pref_id,
-    (SELECT pref_id FROM shared_preferences AS p WHERE {_REVOKED_MATCH_SQL}
-     ORDER BY p.pref_id LIMIT 1) AS revoked_pref_id,
+    (SELECT pref_id FROM (
+         SELECT p.pref_id, p.pref_id IS NOT c.related_pref_id AS inferred_match
+         FROM shared_preferences AS p WHERE {_REVOKED_MATCH_SQL}
+     ) ORDER BY inferred_match, pref_id LIMIT 1) AS revoked_pref_id,
     (SELECT candidate_id FROM preference_candidates AS r
      WHERE r.dedupe_key = c.dedupe_key AND r.scope = c.scope
        AND r.normalized_statement = c.normalized_statement AND r.status = 'REJECTED'
@@ -262,26 +278,35 @@ def _parse_timestamp(timestamp):
     return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 
 
-def pref_read(*, scope="GLOBAL", render_markdown=False):
+def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_for=None):
     """Return the active global preferences from a read-only snapshot."""
     _check_scope(scope)
     if type(render_markdown) is not bool:
         raise MemKBError("INVALID_ARGUMENT", "render_markdown must be a boolean")
+    queries = [
+        (_ACTIVE_PREFERENCES_SQL, ()),
+        (_VIEW_META_SQL, (VIEW_NAME,)),
+        (_PENDING_CANDIDATES_SQL, (scope,)),
+    ]
+    if include_revoked_matches_for is not None:
+        if not isinstance(include_revoked_matches_for, list):
+            raise MemKBError("INVALID_ARGUMENT", "include_revoked_matches_for must be an array")
+        normalized_statements = {}
+        for statement in include_revoked_matches_for:
+            _check_text("include_revoked_matches_for item", statement)
+            normalized_statements[_normalized_statement("include_revoked_matches_for item", statement)] = None
+        queries.extend((_REVOKED_STATEMENTS_SQL, (scope, statement)) for statement in normalized_statements)
     paths = resolve_runtime_paths()
-    snapshot = db.read_snapshot(
-        paths.state_root, DATABASE, (
-            (_ACTIVE_PREFERENCES_SQL, ()),
-            (_VIEW_META_SQL, (VIEW_NAME,)),
-            (_PENDING_CANDIDATES_SQL, (scope,)),
-        ),
-    )
+    snapshot = db.read_snapshot(paths.state_root, DATABASE, queries)
+    revoked_matches = []
     if snapshot is None:
         preferences = []
         meta = {"last_commit_seq": 0, "last_rendered_seq": 0, "last_error": None}
         pending = {"total_pending": 0, "oldest_pending": None}
     else:
-        preferences, rows, [pending] = snapshot
+        preferences, rows, [pending], *revoked_pages = snapshot
         meta = _view_meta(rows)
+        revoked_matches = [match for page in revoked_pages for match in page]
     try:
         disk_sequence = _view_sequence(paths)
         if disk_sequence is None:
@@ -310,6 +335,8 @@ def pref_read(*, scope="GLOBAL", render_markdown=False):
     }
     if render_markdown:
         result["markdown"] = _render_markdown(preferences)
+    if include_revoked_matches_for is not None:
+        result["revoked_matches"] = revoked_matches
     return result
 
 
@@ -328,7 +355,7 @@ def _idempotent_result(connection, request_id, operation, payload, apply):
     if previous is not None:
         if previous["operation"] != operation or previous["payload_hash"] != payload_hash:
             raise MemKBError("IDEMPOTENCY_CONFLICT", "This request_id has a different prior request")
-        return previous["outcome_status"], json.loads(previous["response_json"])
+        return previous["outcome_status"], json.loads(previous["response_json"]), True
     try:
         response = apply()
         outcome = "APPLIED"
@@ -341,7 +368,7 @@ def _idempotent_result(connection, request_id, operation, payload, apply):
         ) VALUES (?, ?, ?, ?, ?, ?)""",
         (request_id, operation, payload_hash, outcome, _canonical_json(response), _now()),
     )
-    return outcome, response
+    return outcome, response, False
 
 
 def _active_match(connection, scope, normalized):
@@ -352,18 +379,70 @@ def _active_match(connection, scope, normalized):
     ).fetchone()
 
 
-def _check_revoked_match(connection, scope, normalized, related_pref_id):
+def _check_revoked_match(connection, scope, normalized, related_pref_id, payload, *, may_restore=True):
     revoked = connection.execute(
         f"""WITH c(scope, normalized_statement, related_pref_id) AS (VALUES (?, ?, ?))
-            SELECT p.pref_id, p.version FROM shared_preferences AS p, c
+            SELECT p.* FROM shared_preferences AS p, c
             WHERE {_REVOKED_MATCH_SQL}
-            ORDER BY p.pref_id LIMIT 1""",
+            ORDER BY p.pref_id IS NOT c.related_pref_id, p.pref_id""",
         (scope, normalized, related_pref_id),
-    ).fetchone()
-    if revoked is not None:
+    ).fetchall()
+    confirmed_id = payload.get("confirm_revoked_pref_id")
+    if not revoked:
+        if confirmed_id is not None:
+            raise MemKBError(
+                "REVOKED_MATCH_REQUIRES_CONFIRMATION", "The confirmed preference no longer matches a revoked record",
+                pref_id=confirmed_id, revoked_matches=[],
+            )
+        return None
+
+    primary = revoked[0]
+    explicit_match = primary["pref_id"] == related_pref_id
+    selected = next((row for row in revoked if row["pref_id"] == confirmed_id), None)
+    if not may_restore or selected is None or (explicit_match and confirmed_id != related_pref_id):
         raise MemKBError(
             "REVOKED_MATCH_REQUIRES_CONFIRMATION", "The statement or association matches a revoked preference",
-            pref_id=revoked["pref_id"], current_version=revoked["version"],
+            pref_id=primary["pref_id"], current_version=primary["version"],
+            revoked_matches=[
+                {key: row[key] for key in ("pref_id", "version", "revoked_at")} for row in revoked
+            ],
+        )
+    _check_preference_version(selected, payload["confirm_revoked_version"])
+    return selected
+
+
+def _revoked_confirmation(pref_id, version):
+    confirmation = {}
+    if pref_id is not None:
+        _check_text("confirm_revoked_pref_id", pref_id)
+        confirmation["confirm_revoked_pref_id"] = pref_id
+    if version is not None:
+        _check_version("confirm_revoked_version", version)
+        confirmation["confirm_revoked_version"] = version
+    return confirmation
+
+
+def _check_revoked_confirmation_pair(payload):
+    if ("confirm_revoked_pref_id" in payload) != ("confirm_revoked_version" in payload):
+        raise MemKBError(
+            "INVALID_ARGUMENT", "confirm_revoked_pref_id and confirm_revoked_version must be provided together",
+        )
+
+
+def _preference_by_id(connection, scope, pref_id):
+    row = connection.execute(
+        "SELECT * FROM shared_preferences WHERE pref_id = ? AND scope = ?", (pref_id, scope),
+    ).fetchone()
+    if row is None:
+        raise MemKBError("INVALID_ARGUMENT", f"Unknown preference: {pref_id}", pref_id=pref_id)
+    return row
+
+
+def _check_preference_version(row, expected_version):
+    if row["version"] != expected_version:
+        raise MemKBError(
+            "VERSION_CONFLICT", "The preference version has changed",
+            pref_id=row["pref_id"], current_version=row["version"],
         )
 
 
@@ -415,6 +494,26 @@ def _insert_preference(connection, scope, statement, normalized, origin_type, qu
     return pref_id
 
 
+def _update_preference(connection, existing, statement, normalized, origin_type, quote, note, client, now):
+    pref_id = existing["pref_id"]
+    connection.execute(
+        """INSERT INTO preference_statement_history (
+            pref_id, scope, statement, normalized_statement, pref_version, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?)""",
+        (pref_id, existing["scope"], existing["statement"], existing["normalized_statement"],
+         existing["version"], now),
+    )
+    connection.execute(
+        """UPDATE shared_preferences
+           SET statement = ?, normalized_statement = ?, source_quote = ?,
+               confirmation_note = ?, source_client = ?, origin_type = ?,
+               status = 'ACTIVE', revoked_at = NULL, version = version + 1, updated_at = ?
+           WHERE pref_id = ?""",
+        (statement, normalized, quote, note, client, origin_type, now, pref_id),
+    )
+    return pref_id
+
+
 def _advance_view(connection, now):
     connection.execute(
         "UPDATE view_sync_meta SET last_commit_seq = last_commit_seq + 1, updated_at = ? "
@@ -424,23 +523,15 @@ def _advance_view(connection, now):
 
 
 def _apply_direct(connection, payload):
+    _check_revoked_confirmation_pair(payload)
     statement = payload["statement"]
     normalized = _normalized_statement("statement", statement)
     pref_id = payload["pref_id"]
     scope = payload["scope"]
     existing = None
     if pref_id is not None:
-        existing = connection.execute(
-            "SELECT * FROM shared_preferences WHERE pref_id = ? AND scope = ?",
-            (pref_id, scope),
-        ).fetchone()
-        if existing is None:
-            raise MemKBError("INVALID_ARGUMENT", f"Unknown preference: {pref_id}", pref_id=pref_id)
-        if existing["version"] != payload["expected_version"]:
-            raise MemKBError(
-                "VERSION_CONFLICT", "The preference version has changed",
-                pref_id=pref_id, current_version=existing["version"],
-            )
+        existing = _preference_by_id(connection, scope, pref_id)
+        _check_preference_version(existing, payload["expected_version"])
         if existing["status"] != "ACTIVE":
             raise MemKBError(
                 "REVOKED_MATCH_REQUIRES_CONFIRMATION", "The preference is revoked",
@@ -452,9 +543,14 @@ def _apply_direct(connection, payload):
         candidate = _pending_candidate(
             connection, payload["source_candidate_id"], payload["expected_candidate_version"], scope
         )
-        _check_revoked_match(connection, scope, normalized, candidate["related_pref_id"])
-
     duplicate = _active_match(connection, scope, normalized)
+    revoked = None
+    # Creation checks ACTIVE uniqueness first. An update still checks for a revoked conflict.
+    if existing is not None or duplicate is None:
+        revoked = _check_revoked_match(
+            connection, scope, normalized, candidate["related_pref_id"] if candidate is not None else None,
+            payload, may_restore=existing is None,
+        )
     if duplicate is not None and duplicate["pref_id"] != pref_id:
         raise MemKBError(
             "DUPLICATE_ACTIVE_PREFERENCE", "An active preference already has this statement",
@@ -465,26 +561,15 @@ def _apply_direct(connection, payload):
     quote = payload["source_quote"] or None
     note = payload["confirmation_note"]
     client = payload["source_client"]
-    if existing is None:
+    origin_type = "DIRECT" if quote is not None else "CANDIDATE_CONFIRMED"
+    target = existing if existing is not None else revoked
+    if target is None:
         pref_id = _insert_preference(
-            connection, scope, statement, normalized, "DIRECT", quote, note, client, now
+            connection, scope, statement, normalized, origin_type, quote, note, client, now,
         )
     else:
-        connection.execute(
-            """INSERT INTO preference_statement_history (
-                pref_id, scope, statement, normalized_statement, pref_version, recorded_at
-            ) VALUES (?, ?, ?, ?, ?, ?)""",
-            (pref_id, scope, existing["statement"], existing["normalized_statement"],
-             existing["version"], now),
-        )
-        origin_type = "DIRECT" if quote is not None else "CANDIDATE_CONFIRMED"
-        connection.execute(
-            """UPDATE shared_preferences
-               SET statement = ?, normalized_statement = ?, source_quote = ?,
-                   confirmation_note = ?, source_client = ?, origin_type = ?,
-                   version = version + 1, updated_at = ?
-               WHERE pref_id = ?""",
-            (statement, normalized, quote, note, client, origin_type, now, pref_id),
+        pref_id = _update_preference(
+            connection, target, statement, normalized, origin_type, quote, note, client, now,
         )
     _advance_view(connection, now)
     row = connection.execute(
@@ -560,20 +645,22 @@ def refresh_view(paths, snapshot):
     return None
 
 
-def _write_request(request_id, operation, payload, apply, *, publishes_view=None):
+def _write_request(request_id, operation, payload, apply, *, publishes_view=None, replay_code=None):
     paths = resolve_runtime_paths()
     snapshot = None
     with db.write_connection(paths.state_root, DATABASE) as connection:
         seed = _view_seed(paths)
         with db.write_transaction(connection):
             initialize_schema(connection, view_seed=seed)
-            outcome, response = _idempotent_result(
+            outcome, response, replayed = _idempotent_result(
                 connection, request_id, operation, payload, lambda: apply(connection, payload),
             )
             if outcome == "APPLIED" and publishes_view is not None and publishes_view(response):
                 snapshot = view_snapshot(connection)
     if outcome != "APPLIED":
         raise MemKBError(response["code"], response["message"], **response["details"])
+    if replayed and replay_code is not None:
+        response["code"] = replay_code
     if snapshot is not None:
         warning = refresh_view(paths, snapshot)
         if warning is not None:
@@ -585,6 +672,7 @@ def pref_upsert_direct(
     *, request_id, statement, source_client, source_quote=None, scope="GLOBAL",
     pref_id=None, expected_version=None, confirmation_note=None,
     source_candidate_id=None, expected_candidate_version=None,
+    confirm_revoked_pref_id=None, confirm_revoked_version=None,
 ):
     """Save a direct preference, optionally resolving a candidate in the same transaction."""
     _check_scope(scope)
@@ -613,6 +701,7 @@ def pref_upsert_direct(
         "scope": scope, "statement": statement, "source_quote": source_quote,
         "source_client": source_client, "pref_id": pref_id, "expected_version": expected_version,
         "confirmation_note": confirmation_note,
+        **_revoked_confirmation(confirm_revoked_pref_id, confirm_revoked_version),
     }
     # Keep the historical payload hash for requests made before candidate linking.
     if source_candidate_id is not None:
@@ -622,6 +711,55 @@ def pref_upsert_direct(
         )
     return _write_request(
         request_id, "pref_upsert_direct", payload, _apply_direct, publishes_view=lambda _: True,
+    )
+
+
+def _apply_revoke(connection, payload):
+    pref_id = payload["pref_id"]
+    preference = _preference_by_id(connection, "GLOBAL", pref_id)
+    _check_preference_version(preference, payload["expected_version"])
+    if preference["status"] != "ACTIVE":
+        raise MemKBError(
+            "PREFERENCE_NOT_ACTIVE", "The preference has already been revoked",
+            pref_id=pref_id, current_version=preference["version"], status=preference["status"],
+        )
+    now = _now()
+    connection.execute(
+        """UPDATE shared_preferences SET status = 'REVOKED', version = version + 1,
+           revoked_at = ?, updated_at = ? WHERE pref_id = ?""",
+        (now, now, pref_id),
+    )
+    superseded = connection.execute(
+        f"""UPDATE preference_candidates AS c
+            SET status = 'SUPERSEDED', version = version + 1, resolved_by_client = ?,
+                resolved_at = ?, resolution_note = ?, updated_at = ?
+            WHERE c.scope = ? AND c.status = 'PENDING' AND EXISTS (
+                SELECT 1 FROM shared_preferences AS p WHERE p.pref_id = ? AND {_REVOKED_MATCH_SQL}
+            )""",
+        (payload["source_client"], now, payload["reason"], now, preference["scope"], pref_id),
+    ).rowcount
+    _advance_view(connection, now)
+    return {
+        "saved": True, "pref_id": pref_id, "status": "REVOKED", "revoked_at": now,
+        "version": preference["version"] + 1, "superseded_candidate_count": superseded,
+    }
+
+
+def pref_revoke(*, request_id, pref_id, expected_version, source_client, reason=None):
+    """Revoke a GLOBAL preference and close matching pending candidates atomically."""
+    _check_text("request_id", request_id)
+    _check_text("pref_id", pref_id)
+    _check_version("expected_version", expected_version)
+    _check_client("source_client", source_client)
+    if reason is not None:
+        _check_text("reason", reason)
+    payload = {
+        "pref_id": pref_id, "expected_version": expected_version, "source_client": source_client,
+        "reason": reason,
+    }
+    return _write_request(
+        request_id, "pref_revoke", payload, _apply_revoke,
+        publishes_view=lambda _: True, replay_code="ALREADY_APPLIED",
     )
 
 
@@ -779,6 +917,7 @@ def candidate_list(*, status="PENDING", scope="GLOBAL", limit=20, cursor=None):
 
 
 def _apply_candidate_adjudicate(connection, payload):
+    _check_revoked_confirmation_pair(payload)
     note = payload["user_confirmation_note"]
     final_statement = payload["final_statement"]
     decision = payload["decision"]
@@ -788,6 +927,8 @@ def _apply_candidate_adjudicate(connection, payload):
         if decision != "ACCEPT":
             raise MemKBError("INVALID_ARGUMENT", "final_statement requires an ACCEPT decision")
         _check_text("final_statement", final_statement)
+    if decision == "REJECT" and "confirm_revoked_pref_id" in payload:
+        raise MemKBError("INVALID_ARGUMENT", "Revoked preference confirmation requires an ACCEPT decision")
     candidate = _pending_candidate(connection, payload["candidate_id"], payload["expected_version"])
     client = payload["resolved_by_client"]
     now = _now()
@@ -797,16 +938,26 @@ def _apply_candidate_adjudicate(connection, payload):
     scope = candidate["scope"]
     statement = final_statement if final_statement is not None else candidate["proposed_statement"]
     normalized = _normalized_statement("final_statement", statement)
-    _check_revoked_match(connection, scope, normalized, candidate["related_pref_id"])
+    revoked = _check_revoked_match(connection, scope, normalized, candidate["related_pref_id"], payload)
     duplicate = _active_match(connection, scope, normalized)
     if duplicate is not None:
+        if revoked is not None:
+            raise MemKBError(
+                "DUPLICATE_ACTIVE_PREFERENCE", "An active preference already has this statement",
+                pref_id=duplicate["pref_id"],
+            )
         return _resolve_candidate(
             connection, candidate, "MERGED_INTO_EXISTING", client, note, duplicate["pref_id"], now
         )
 
-    pref_id = _insert_preference(
-        connection, scope, statement, normalized, "CANDIDATE_CONFIRMED", None, note, client, now,
-    )
+    if revoked is None:
+        pref_id = _insert_preference(
+            connection, scope, statement, normalized, "CANDIDATE_CONFIRMED", None, note, client, now,
+        )
+    else:
+        pref_id = _update_preference(
+            connection, revoked, statement, normalized, "CANDIDATE_CONFIRMED", None, note, client, now,
+        )
     _advance_view(connection, now)
     return _resolve_candidate(connection, candidate, "ACCEPTED", client, note, pref_id, now)
 
@@ -814,6 +965,7 @@ def _apply_candidate_adjudicate(connection, payload):
 def candidate_adjudicate(
     *, request_id, candidate_id, expected_version, decision, resolved_by_client,
     final_statement=None, user_confirmation_note=None,
+    confirm_revoked_pref_id=None, confirm_revoked_version=None,
 ):
     """Resolve one candidate using its current state and the user's explicit confirmation."""
     _check_text("request_id", request_id)
@@ -830,6 +982,7 @@ def candidate_adjudicate(
         "candidate_id": candidate_id, "expected_version": expected_version, "decision": decision,
         "resolved_by_client": resolved_by_client, "final_statement": final_statement,
         "user_confirmation_note": user_confirmation_note,
+        **_revoked_confirmation(confirm_revoked_pref_id, confirm_revoked_version),
     }
     return _write_request(
         request_id, "candidate_adjudicate", payload, _apply_candidate_adjudicate,
