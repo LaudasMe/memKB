@@ -1,5 +1,6 @@
 """Preference and candidate persistence, idempotency and USER.md rendering."""
 
+import base64
 import hashlib
 import json
 import re
@@ -7,7 +8,7 @@ import sqlite3
 import stat
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from string import ascii_lowercase, ascii_uppercase
 from unicodedata import normalize
 from uuid import uuid4
@@ -36,6 +37,53 @@ _ACTIVE_PREFERENCES_SQL = f"""
 """
 _VIEW_META_SQL = """
     SELECT last_commit_seq, last_rendered_seq, last_error FROM view_sync_meta WHERE view_name = ?
+"""
+_CANDIDATE_STATUSES = ("PENDING", "ACCEPTED", "REJECTED", "SUPERSEDED", "MERGED_INTO_EXISTING")
+_CANDIDATE_ID = re.compile(r"cand_[0-9a-f]{12}")
+_CURSOR_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
+_SENSITIVE_EVIDENCE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?<![\w/])(?:file://)?(?:/(?:Users|home)/[^/\s]+|/root/|~/[^/\s]+)"
+    r"|\b[A-Z]:[\\/]Users[\\/][^\\/\s]+"
+    r"|\b(?:gh[pousr]_|github_pat_|xox[baprs]-|sk-(?:proj|svcacct|admin)-)[A-Za-z0-9_-]+"
+    r'|\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@',
+    re.IGNORECASE,
+)
+_EVIDENCE_CREDENTIAL = re.compile(
+    r"""(?<![\w])(?:password|passwd|passphrase|api[-_ ]?key|(?:access|refresh|auth)[-_ ]?token"""
+    r"""|client[-_ ]?secret|secret[-_ ]?key|secret|authorization)["']?\s*[:=][ \t]*"""
+    r"""(?:(?:Bearer|Basic)[ \t]+)?"""
+    r"""("[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;，；]+)""",
+    re.IGNORECASE,
+)
+_REDACTED_VALUE = re.compile(r"(?:\[redacted\]|<redacted>|redacted|\*+|\$\{\w+\}|\$\w+)", re.IGNORECASE)
+_PENDING_CANDIDATES_SQL = """
+    SELECT COUNT(*) AS total_pending, MIN(created_at) AS oldest_pending
+    FROM preference_candidates WHERE scope = ? AND status = 'PENDING'
+"""
+# A revoked match takes precedence over an active duplicate. Keep the predicate
+# identical for candidate hints and for the write transaction's recheck.
+_REVOKED_MATCH_SQL = """
+    p.scope = c.scope AND p.status = 'REVOKED' AND (
+        p.pref_id = c.related_pref_id OR p.normalized_statement = c.normalized_statement
+        OR EXISTS (
+            SELECT 1 FROM preference_statement_history AS h
+            WHERE h.pref_id = p.pref_id AND h.scope = c.scope
+              AND h.normalized_statement = c.normalized_statement
+        )
+    )
+"""
+_CANDIDATE_HINT_FIELDS = f"""
+    (SELECT pref_id FROM shared_preferences AS p
+     WHERE p.scope = c.scope AND p.normalized_statement = c.normalized_statement
+       AND p.status = 'ACTIVE') AS active_pref_id,
+    (SELECT pref_id FROM shared_preferences AS p WHERE {_REVOKED_MATCH_SQL}
+     ORDER BY p.pref_id LIMIT 1) AS revoked_pref_id,
+    (SELECT candidate_id FROM preference_candidates AS r
+     WHERE r.dedupe_key = c.dedupe_key AND r.scope = c.scope
+       AND r.normalized_statement = c.normalized_statement AND r.status = 'REJECTED'
+       AND r.candidate_id <> c.candidate_id
+     ORDER BY r.updated_at DESC, r.candidate_id DESC LIMIT 1) AS rejected_candidate_id
 """
 
 _SCHEMA = (
@@ -127,13 +175,31 @@ def _check_scope(scope):
         raise MemKBError("UNSUPPORTED_SCOPE", "Only GLOBAL scope is supported")
 
 
-def _check_text(name, value):
-    if not isinstance(value, str) or not value.strip():
-        raise MemKBError("INVALID_ARGUMENT", f"{name} must be a nonempty string")
+def _check_text(name, value, *, allow_empty=False):
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        requirement = "a string" if allow_empty else "a nonempty string"
+        raise MemKBError("INVALID_ARGUMENT", f"{name} must be {requirement}")
     try:
         value.encode("utf-8")
     except UnicodeError as error:
         raise MemKBError("INVALID_ARGUMENT", f"{name} must be valid Unicode") from error
+
+
+def _check_version(name, value):
+    if type(value) is not int or value < 1:
+        raise MemKBError("INVALID_ARGUMENT", f"{name} must be a positive integer")
+
+
+def _check_client(name, value):
+    if value not in ("codex", "agy", "dsh", "cli"):
+        raise MemKBError("INVALID_ARGUMENT", f"Invalid {name}")
+
+
+def _normalized_statement(name, statement):
+    normalized = normalize_statement(statement)
+    if not normalized:
+        raise MemKBError("INVALID_ARGUMENT", f"{name} must have a nonempty normalized form")
+    return normalized
 
 
 def initialize_schema(connection, *, view_seed=0):
@@ -192,6 +258,10 @@ def _view_seed(paths):
     return 0
 
 
+def _parse_timestamp(timestamp):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+
+
 def pref_read(*, scope="GLOBAL", render_markdown=False):
     """Return the active global preferences from a read-only snapshot."""
     _check_scope(scope)
@@ -199,13 +269,18 @@ def pref_read(*, scope="GLOBAL", render_markdown=False):
         raise MemKBError("INVALID_ARGUMENT", "render_markdown must be a boolean")
     paths = resolve_runtime_paths()
     snapshot = db.read_snapshot(
-        paths.state_root, DATABASE, ((_ACTIVE_PREFERENCES_SQL, ()), (_VIEW_META_SQL, (VIEW_NAME,)))
+        paths.state_root, DATABASE, (
+            (_ACTIVE_PREFERENCES_SQL, ()),
+            (_VIEW_META_SQL, (VIEW_NAME,)),
+            (_PENDING_CANDIDATES_SQL, (scope,)),
+        ),
     )
     if snapshot is None:
         preferences = []
         meta = {"last_commit_seq": 0, "last_rendered_seq": 0, "last_error": None}
+        pending = {"total_pending": 0, "oldest_pending": None}
     else:
-        preferences, rows = snapshot
+        preferences, rows, [pending] = snapshot
         meta = _view_meta(rows)
     try:
         disk_sequence = _view_sequence(paths)
@@ -219,8 +294,18 @@ def pref_read(*, scope="GLOBAL", render_markdown=False):
             )
     except (OSError, MemKBError):
         up_to_date = False
+    total_pending = pending["total_pending"]
+    oldest_pending = pending["oldest_pending"]
+    organizer_hint = None
+    if total_pending >= 3 or (
+        oldest_pending is not None
+        and _parse_timestamp(_now()) - _parse_timestamp(oldest_pending) > timedelta(days=7)
+    ):
+        organizer_hint = f"有 {total_pending} 条待审偏好候选，可以按需整理。"
     result = {
         "preferences": preferences,
+        "pending_candidate_count": total_pending,
+        "organizer_hint": organizer_hint,
         "view_sync_status": {**meta, "up_to_date": up_to_date},
     }
     if render_markdown:
@@ -259,10 +344,88 @@ def _idempotent_result(connection, request_id, operation, payload, apply):
     return outcome, response
 
 
+def _active_match(connection, scope, normalized):
+    return connection.execute(
+        """SELECT pref_id FROM shared_preferences
+           WHERE scope = ? AND normalized_statement = ? AND status = 'ACTIVE'""",
+        (scope, normalized),
+    ).fetchone()
+
+
+def _check_revoked_match(connection, scope, normalized, related_pref_id):
+    revoked = connection.execute(
+        f"""WITH c(scope, normalized_statement, related_pref_id) AS (VALUES (?, ?, ?))
+            SELECT p.pref_id, p.version FROM shared_preferences AS p, c
+            WHERE {_REVOKED_MATCH_SQL}
+            ORDER BY p.pref_id LIMIT 1""",
+        (scope, normalized, related_pref_id),
+    ).fetchone()
+    if revoked is not None:
+        raise MemKBError(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", "The statement or association matches a revoked preference",
+            pref_id=revoked["pref_id"], current_version=revoked["version"],
+        )
+
+
+def _pending_candidate(connection, candidate_id, expected_version, scope="GLOBAL"):
+    candidate = connection.execute(
+        "SELECT * FROM preference_candidates WHERE candidate_id = ?",
+        (candidate_id,),
+    ).fetchone()
+    if candidate is None:
+        raise MemKBError("INVALID_ARGUMENT", "Unknown candidate", candidate_id=candidate_id)
+    if candidate["scope"] != scope:
+        raise MemKBError("UNSUPPORTED_SCOPE", "Candidate and preference scopes must match")
+    if candidate["status"] != "PENDING":
+        raise MemKBError(
+            "CANDIDATE_NOT_PENDING", "The candidate has already been closed",
+            candidate_id=candidate_id, status=candidate["status"],
+        )
+    if candidate["version"] != expected_version:
+        raise MemKBError(
+            "VERSION_CONFLICT", "The candidate version has changed",
+            candidate_id=candidate_id, current_version=candidate["version"],
+        )
+    return candidate
+
+
+def _resolve_candidate(connection, candidate, status, client, note, pref_id, now):
+    connection.execute(
+        """UPDATE preference_candidates
+           SET status = ?, version = version + 1, resolved_by_client = ?, resolved_at = ?,
+               resolution_note = ?, resulting_pref_id = ?, updated_at = ?
+           WHERE candidate_id = ?""",
+        (status, client, now, note, pref_id, now, candidate["candidate_id"]),
+    )
+    return {
+        "saved": True, "candidate_id": candidate["candidate_id"], "status": status,
+        "version": candidate["version"] + 1, "resulting_pref_id": pref_id,
+    }
+
+
+def _insert_preference(connection, scope, statement, normalized, origin_type, quote, note, client, now):
+    pref_id = f"pref_{uuid4().hex[:12]}"
+    connection.execute(
+        """INSERT INTO shared_preferences (
+            pref_id, scope, statement, normalized_statement, origin_type, source_quote,
+            confirmation_note, source_client, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)""",
+        (pref_id, scope, statement, normalized, origin_type, quote, note, client, now, now),
+    )
+    return pref_id
+
+
+def _advance_view(connection, now):
+    connection.execute(
+        "UPDATE view_sync_meta SET last_commit_seq = last_commit_seq + 1, updated_at = ? "
+        "WHERE view_name = ?",
+        (now, VIEW_NAME),
+    )
+
+
 def _apply_direct(connection, payload):
-    normalized = normalize_statement(payload["statement"])
-    if not normalized:
-        raise MemKBError("INVALID_ARGUMENT", "statement must have a nonempty normalized form")
+    statement = payload["statement"]
+    normalized = _normalized_statement("statement", statement)
     pref_id = payload["pref_id"]
     scope = payload["scope"]
     existing = None
@@ -284,11 +447,14 @@ def _apply_direct(connection, payload):
                 pref_id=pref_id, current_version=existing["version"],
             )
 
-    duplicate = connection.execute(
-        """SELECT pref_id FROM shared_preferences
-           WHERE scope = ? AND normalized_statement = ? AND status = 'ACTIVE'""",
-        (scope, normalized),
-    ).fetchone()
+    candidate = None
+    if "source_candidate_id" in payload:
+        candidate = _pending_candidate(
+            connection, payload["source_candidate_id"], payload["expected_candidate_version"], scope
+        )
+        _check_revoked_match(connection, scope, normalized, candidate["related_pref_id"])
+
+    duplicate = _active_match(connection, scope, normalized)
     if duplicate is not None and duplicate["pref_id"] != pref_id:
         raise MemKBError(
             "DUPLICATE_ACTIVE_PREFERENCE", "An active preference already has this statement",
@@ -296,18 +462,12 @@ def _apply_direct(connection, payload):
         )
 
     now = _now()
-    fields = (
-        payload["statement"], normalized, payload["source_quote"],
-        payload["confirmation_note"], payload["source_client"],
-    )
+    quote = payload["source_quote"] or None
+    note = payload["confirmation_note"]
+    client = payload["source_client"]
     if existing is None:
-        pref_id = f"pref_{uuid4().hex[:12]}"
-        connection.execute(
-            """INSERT INTO shared_preferences (
-                pref_id, scope, statement, normalized_statement, source_quote, confirmation_note,
-                source_client, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)""",
-            (pref_id, scope, *fields, now, now),
+        pref_id = _insert_preference(
+            connection, scope, statement, normalized, "DIRECT", quote, note, client, now
         )
     else:
         connection.execute(
@@ -317,23 +477,29 @@ def _apply_direct(connection, payload):
             (pref_id, scope, existing["statement"], existing["normalized_statement"],
              existing["version"], now),
         )
+        origin_type = "DIRECT" if quote is not None else "CANDIDATE_CONFIRMED"
         connection.execute(
             """UPDATE shared_preferences
                SET statement = ?, normalized_statement = ?, source_quote = ?,
-                   confirmation_note = ?, source_client = ?, origin_type = 'DIRECT',
+                   confirmation_note = ?, source_client = ?, origin_type = ?,
                    version = version + 1, updated_at = ?
                WHERE pref_id = ?""",
-            (*fields, now, pref_id),
+            (statement, normalized, quote, note, client, origin_type, now, pref_id),
         )
-    connection.execute(
-        "UPDATE view_sync_meta SET last_commit_seq = last_commit_seq + 1, updated_at = ? "
-        "WHERE view_name = ?",
-        (now, VIEW_NAME),
-    )
+    _advance_view(connection, now)
     row = connection.execute(
         f"SELECT {_PREFERENCE_FIELDS} FROM shared_preferences WHERE pref_id = ?", (pref_id,)
     ).fetchone()
-    return {"saved": True, **dict(row)}
+    result = {"saved": True, **dict(row)}
+    if candidate is not None:
+        resolution = _resolve_candidate(
+            connection, candidate, "MERGED_INTO_EXISTING", client, note, pref_id, now
+        )
+        result.update(
+            candidate_id=resolution["candidate_id"], candidate_status=resolution["status"],
+            candidate_version=resolution["version"],
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -394,45 +560,278 @@ def refresh_view(paths, snapshot):
     return None
 
 
-def pref_upsert_direct(
-    *, request_id, statement, source_quote, source_client, scope="GLOBAL",
-    pref_id=None, expected_version=None, confirmation_note=None,
-):
-    """Save a direct preference or replay the original business receipt."""
-    _check_scope(scope)
-    for name, value in (("request_id", request_id), ("statement", statement),
-                        ("source_quote", source_quote)):
-        _check_text(name, value)
-    if confirmation_note is not None:
-        _check_text("confirmation_note", confirmation_note)
-    if source_client not in ("codex", "agy", "dsh", "cli"):
-        raise MemKBError("INVALID_ARGUMENT", "Invalid source_client")
-    if pref_id is not None:
-        _check_text("pref_id", pref_id)
-        if type(expected_version) is not int or expected_version < 1:
-            raise MemKBError("INVALID_ARGUMENT", "expected_version must be a positive integer")
-    elif expected_version is not None:
-        raise MemKBError("INVALID_ARGUMENT", "expected_version requires a pref_id")
-    payload = {
-        "scope": scope, "statement": statement, "source_quote": source_quote,
-        "source_client": source_client, "pref_id": pref_id, "expected_version": expected_version,
-        "confirmation_note": confirmation_note,
-    }
+def _write_request(request_id, operation, payload, apply, *, publishes_view=None):
     paths = resolve_runtime_paths()
+    snapshot = None
     with db.write_connection(paths.state_root, DATABASE) as connection:
         seed = _view_seed(paths)
         with db.write_transaction(connection):
             initialize_schema(connection, view_seed=seed)
             outcome, response = _idempotent_result(
-                connection, request_id, "pref_upsert_direct", payload,
-                lambda: _apply_direct(connection, payload),
+                connection, request_id, operation, payload, lambda: apply(connection, payload),
             )
-            if outcome == "APPLIED":
+            if outcome == "APPLIED" and publishes_view is not None and publishes_view(response):
                 snapshot = view_snapshot(connection)
     if outcome != "APPLIED":
         raise MemKBError(response["code"], response["message"], **response["details"])
-
-    warning = refresh_view(paths, snapshot)
-    if warning is not None:
-        response["view_sync_warning"] = warning
+    if snapshot is not None:
+        warning = refresh_view(paths, snapshot)
+        if warning is not None:
+            response["view_sync_warning"] = warning
     return response
+
+
+def pref_upsert_direct(
+    *, request_id, statement, source_client, source_quote=None, scope="GLOBAL",
+    pref_id=None, expected_version=None, confirmation_note=None,
+    source_candidate_id=None, expected_candidate_version=None,
+):
+    """Save a direct preference, optionally resolving a candidate in the same transaction."""
+    _check_scope(scope)
+    _check_text("request_id", request_id)
+    _check_text("statement", statement)
+    _check_client("source_client", source_client)
+    if confirmation_note is not None:
+        _check_text("confirmation_note", confirmation_note)
+    if pref_id is not None:
+        _check_text("pref_id", pref_id)
+        _check_version("expected_version", expected_version)
+    elif expected_version is not None:
+        raise MemKBError("INVALID_ARGUMENT", "expected_version requires a pref_id")
+    if source_candidate_id is not None:
+        _check_text("source_candidate_id", source_candidate_id)
+        _check_version("expected_candidate_version", expected_candidate_version)
+        if pref_id is None:
+            raise MemKBError("INVALID_ARGUMENT", "source_candidate_id requires a pref_id")
+    elif expected_candidate_version is not None:
+        raise MemKBError("INVALID_ARGUMENT", "expected_candidate_version requires a source_candidate_id")
+    if source_candidate_id is not None and source_quote in (None, ""):
+        _check_text("confirmation_note", confirmation_note)
+    else:
+        _check_text("source_quote", source_quote)
+    payload = {
+        "scope": scope, "statement": statement, "source_quote": source_quote,
+        "source_client": source_client, "pref_id": pref_id, "expected_version": expected_version,
+        "confirmation_note": confirmation_note,
+    }
+    # Keep the historical payload hash for requests made before candidate linking.
+    if source_candidate_id is not None:
+        payload.update(
+            source_candidate_id=source_candidate_id,
+            expected_candidate_version=expected_candidate_version,
+        )
+    return _write_request(
+        request_id, "pref_upsert_direct", payload, _apply_direct, publishes_view=lambda _: True,
+    )
+
+
+def _candidate_with_hints(row):
+    item = dict(row)
+    item["conflict_hints"] = {
+        field: item.pop(field) for field in ("active_pref_id", "revoked_pref_id", "rejected_candidate_id")
+    }
+    return item
+
+
+def _check_candidate_evidence(summary):
+    if _SENSITIVE_EVIDENCE.search(summary) or any(
+        not _REDACTED_VALUE.fullmatch(match[1].strip("\"'").rstrip(".。!?！？"))
+        for match in _EVIDENCE_CREDENTIAL.finditer(summary)
+    ):
+        raise MemKBError("INVALID_ARGUMENT", "evidence_summary must exclude credentials, private keys and home paths")
+
+
+def _apply_candidate_append(connection, payload):
+    scope = payload["scope"]
+    proposed = payload["proposed_statement"]
+    normalized = _normalized_statement("proposed_statement", proposed)
+    dedupe_key = hashlib.sha256(f"{scope}\0{normalized}".encode("utf-8")).hexdigest()
+    related = payload["related_pref_id"]
+    summary = payload["evidence_summary"]
+    _check_candidate_evidence(summary)
+    if related is not None and connection.execute(
+        """SELECT 1 FROM shared_preferences
+           WHERE pref_id = ? AND scope = ? AND status IN ('ACTIVE', 'REVOKED')""",
+        (related, scope),
+    ).fetchone() is None:
+        raise MemKBError("INVALID_ARGUMENT", "related_pref_id must refer to a preference in the same scope")
+    now = _now()
+    existing = connection.execute(
+        """SELECT candidate_id, evidence_summary FROM preference_candidates
+           WHERE scope = ? AND dedupe_key = ? AND normalized_statement = ? AND status = 'PENDING'
+             AND (related_pref_id IS NULL OR ? IS NULL OR related_pref_id = ?)
+           ORDER BY related_pref_id IS NULL, updated_at DESC, candidate_id DESC LIMIT 1""",
+        (scope, dedupe_key, normalized, related, related),
+    ).fetchone()
+    if existing is None:
+        candidate_id = f"cand_{uuid4().hex[:12]}"
+        connection.execute(
+            """INSERT INTO preference_candidates (
+                candidate_id, dedupe_key, scope, proposed_statement, normalized_statement,
+                evidence_summary, source_client, source_session_ref, related_pref_id,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)""",
+            (candidate_id, dedupe_key, scope, proposed, normalized, summary,
+             payload["source_client"], payload["source_session_ref"], related, now, now),
+        )
+    else:
+        candidate_id = existing["candidate_id"]
+        previous_summary = existing["evidence_summary"]
+        if f"\n\n{summary}\n\n" in f"\n\n{previous_summary}\n\n":
+            summary = previous_summary
+        else:
+            summary = f"{previous_summary}\n\n{summary}"
+        connection.execute(
+            """UPDATE preference_candidates
+               SET evidence_summary = ?, related_pref_id = COALESCE(related_pref_id, ?),
+                   occurrence_count = occurrence_count + 1, version = version + 1, updated_at = ?
+               WHERE candidate_id = ?""",
+            (summary, related, now, candidate_id),
+        )
+    result = connection.execute(
+        f"""SELECT candidate_id, version, occurrence_count, related_pref_id, {_CANDIDATE_HINT_FIELDS}
+            FROM preference_candidates AS c WHERE candidate_id = ?""",
+        (candidate_id,),
+    ).fetchone()
+    return {"saved": True, **_candidate_with_hints(result)}
+
+
+def candidate_append(
+    *, request_id, proposed_statement, evidence_summary, source_client,
+    scope="GLOBAL", source_session_ref="", related_pref_id=None,
+):
+    """Append a candidate using only the caller's necessary, redacted evidence summary."""
+    _check_scope(scope)
+    _check_client("source_client", source_client)
+    for name, value in (("request_id", request_id), ("proposed_statement", proposed_statement),
+                        ("evidence_summary", evidence_summary)):
+        _check_text(name, value)
+    if source_session_ref != "":
+        _check_text("source_session_ref", source_session_ref)
+    if related_pref_id is not None:
+        _check_text("related_pref_id", related_pref_id)
+    payload = {
+        "scope": scope, "proposed_statement": proposed_statement, "evidence_summary": evidence_summary,
+        "source_client": source_client, "source_session_ref": source_session_ref,
+        "related_pref_id": related_pref_id,
+    }
+    return _write_request(request_id, "candidate_append", payload, _apply_candidate_append)
+
+
+def _cursor_position(cursor, status):
+    if cursor is None:
+        return None
+    try:
+        if not isinstance(cursor, str) or len(cursor) > 512:
+            raise ValueError
+        data = base64.b64decode(cursor, altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(data).decode("ascii") != cursor:
+            raise ValueError
+        position = json.loads(data)
+        if not isinstance(position, list) or len(position) != 3 or position[0] != status:
+            raise ValueError
+        _, updated_at, candidate_id = position
+        if not isinstance(updated_at, str) or not _CURSOR_TIME.fullmatch(updated_at):
+            raise ValueError
+        _parse_timestamp(updated_at)
+        if not isinstance(candidate_id, str) or not _CANDIDATE_ID.fullmatch(candidate_id):
+            raise ValueError
+    except (ValueError, RecursionError) as error:
+        raise MemKBError("INVALID_ARGUMENT", "Invalid candidate cursor for this status") from error
+    return updated_at, candidate_id
+
+
+def candidate_list(*, status="PENDING", scope="GLOBAL", limit=20, cursor=None):
+    """List one page and compute its hints and pending count in one read-only snapshot."""
+    _check_scope(scope)
+    if status not in _CANDIDATE_STATUSES:
+        raise MemKBError("INVALID_ARGUMENT", "Invalid candidate status")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise MemKBError("INVALID_ARGUMENT", "limit must be an integer between 1 and 100")
+    position = _cursor_position(cursor, status)
+    condition = ""
+    parameters = (scope, status)
+    if position is not None:
+        condition = "AND (c.updated_at, c.candidate_id) < (?, ?)"
+        parameters += position
+    page_sql = f"""
+        SELECT candidate_id, proposed_statement, evidence_summary, source_client, occurrence_count,
+               related_pref_id, status, version, updated_at, {_CANDIDATE_HINT_FIELDS}
+        FROM preference_candidates AS c WHERE c.scope = ? AND c.status = ? {condition}
+        ORDER BY c.updated_at DESC, c.candidate_id DESC LIMIT ?
+    """
+    paths = resolve_runtime_paths()
+    snapshot = db.read_snapshot(
+        paths.state_root, DATABASE, (
+            (page_sql, (*parameters, limit + 1)), (_PENDING_CANDIDATES_SQL, (scope,)),
+        ),
+    )
+    if snapshot is None:
+        return {"items": [], "next_cursor": None, "total_pending": 0}
+    rows, [pending] = snapshot
+    items = [_candidate_with_hints(row) for row in rows[:limit]]
+    next_cursor = None
+    if len(rows) > limit:
+        last = items[-1]
+        anchor = _canonical_json([status, last["updated_at"], last["candidate_id"]])
+        next_cursor = base64.urlsafe_b64encode(anchor.encode("utf-8")).decode("ascii")
+    return {"items": items, "next_cursor": next_cursor, "total_pending": pending["total_pending"]}
+
+
+def _apply_candidate_adjudicate(connection, payload):
+    note = payload["user_confirmation_note"]
+    final_statement = payload["final_statement"]
+    decision = payload["decision"]
+    if decision == "ACCEPT" or note is not None:
+        _check_text("user_confirmation_note", note)
+    if final_statement is not None:
+        if decision != "ACCEPT":
+            raise MemKBError("INVALID_ARGUMENT", "final_statement requires an ACCEPT decision")
+        _check_text("final_statement", final_statement)
+    candidate = _pending_candidate(connection, payload["candidate_id"], payload["expected_version"])
+    client = payload["resolved_by_client"]
+    now = _now()
+    if decision == "REJECT":
+        return _resolve_candidate(connection, candidate, "REJECTED", client, note, None, now)
+
+    scope = candidate["scope"]
+    statement = final_statement if final_statement is not None else candidate["proposed_statement"]
+    normalized = _normalized_statement("final_statement", statement)
+    _check_revoked_match(connection, scope, normalized, candidate["related_pref_id"])
+    duplicate = _active_match(connection, scope, normalized)
+    if duplicate is not None:
+        return _resolve_candidate(
+            connection, candidate, "MERGED_INTO_EXISTING", client, note, duplicate["pref_id"], now
+        )
+
+    pref_id = _insert_preference(
+        connection, scope, statement, normalized, "CANDIDATE_CONFIRMED", None, note, client, now,
+    )
+    _advance_view(connection, now)
+    return _resolve_candidate(connection, candidate, "ACCEPTED", client, note, pref_id, now)
+
+
+def candidate_adjudicate(
+    *, request_id, candidate_id, expected_version, decision, resolved_by_client,
+    final_statement=None, user_confirmation_note=None,
+):
+    """Resolve one candidate using its current state and the user's explicit confirmation."""
+    _check_text("request_id", request_id)
+    _check_text("candidate_id", candidate_id)
+    _check_version("expected_version", expected_version)
+    _check_client("resolved_by_client", resolved_by_client)
+    if decision not in ("ACCEPT", "REJECT"):
+        raise MemKBError("INVALID_ARGUMENT", "decision must be ACCEPT or REJECT")
+    if user_confirmation_note is not None:
+        _check_text("user_confirmation_note", user_confirmation_note, allow_empty=True)
+    if final_statement is not None:
+        _check_text("final_statement", final_statement, allow_empty=True)
+    payload = {
+        "candidate_id": candidate_id, "expected_version": expected_version, "decision": decision,
+        "resolved_by_client": resolved_by_client, "final_statement": final_statement,
+        "user_confirmation_note": user_confirmation_note,
+    }
+    return _write_request(
+        request_id, "candidate_adjudicate", payload, _apply_candidate_adjudicate,
+        publishes_view=lambda result: result["status"] == "ACCEPTED",
+    )

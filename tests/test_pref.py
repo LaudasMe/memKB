@@ -1,5 +1,6 @@
 """Preference and candidate acceptance tests (AT-01 through AT-06)."""
 
+import base64
 import json
 import os
 import selectors
@@ -64,6 +65,30 @@ class PreferenceTests(unittest.TestCase):
     def rows(self, statement, parameters=()):
         rows, = db.read_snapshot(self.fixture.state, pref_store.DATABASE, ((statement, parameters),))
         return [tuple(row.values()) for row in rows]
+
+    def append(self, request_id, proposed_statement="建议偏好", **fields):
+        return pref_store.candidate_append(**{
+            "request_id": request_id, "proposed_statement": proposed_statement,
+            "evidence_summary": "已脱敏的推断摘要", "source_client": "codex", **fields,
+        })
+
+    def decide(self, request_id, candidate, decision="ACCEPT", **fields):
+        return pref_store.candidate_adjudicate(**{
+            "request_id": request_id, "candidate_id": candidate["candidate_id"],
+            "expected_version": candidate["version"], "decision": decision,
+            "resolved_by_client": "agy", **fields,
+        })
+
+    def preference_state(self):
+        tables = {
+            "shared_preferences": "pref_id", "preference_statement_history": "id",
+            "preference_candidates": "candidate_id", "view_sync_meta": "view_name",
+        }
+        business_rows = db.read_snapshot(
+            self.fixture.state, pref_store.DATABASE,
+            tuple((f"SELECT * FROM {table} ORDER BY {key}", ()) for table, key in tables.items()),
+        )
+        return business_rows, snapshot_paths(self.view)
 
     def read_without_scratch(self):
         before = snapshot_paths(self.fixture.root)
@@ -146,6 +171,330 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual([("APPLIED",), ("CONFLICT",)], self.rows(
             "SELECT outcome_status FROM idempotency_keys ORDER BY outcome_status"
         ))
+
+    def test_candidate_append_merges_only_compatible_associations_and_replays(self):
+        first_pref = self.upsert("first-pref", "已有偏好一")["pref_id"]
+        other_pref = self.upsert("other-pref", "已有偏好二")["pref_id"]
+        sequence = pref_store.pref_read()["view_sync_status"]
+        first = self.append("first", "ＡＢＣ。", source_session_ref="session-1")
+        linked = self.append("link", "abc!", related_pref_id=first_pref,
+                             evidence_summary="补充的脱敏摘要")
+        self.assertEqual(first["candidate_id"], linked["candidate_id"])
+        self.assertEqual((2, 2, first_pref), (
+            linked["occurrence_count"], linked["version"], linked["related_pref_id"],
+        ))
+        self.assertEqual(first, self.append("first", "ＡＢＣ。", source_session_ref="session-1"))
+        self.assert_pref_error("IDEMPOTENCY_CONFLICT", self.append, "first", "ABC",
+                               source_session_ref="session-1")
+        continued = self.append("unlinked", "ABC", evidence_summary="补充的脱敏摘要")
+        self.assertEqual((first["candidate_id"], 3, 3, first_pref), (
+            continued["candidate_id"], continued["occurrence_count"],
+            continued["version"], continued["related_pref_id"],
+        ))
+        other = self.append("other", "abc", related_pref_id=other_pref)
+        self.assertNotEqual(first["candidate_id"], other["candidate_id"])
+        self.assertEqual((1, 1), (other["version"], other["occurrence_count"]))
+        self.assertEqual([("ＡＢＣ。", "已脱敏的推断摘要\n\n补充的脱敏摘要", "session-1")], self.rows(
+            """SELECT proposed_statement, evidence_summary, source_session_ref
+               FROM preference_candidates WHERE candidate_id = ?""",
+            (first["candidate_id"],),
+        ))
+        self.assertEqual(sequence, pref_store.pref_read()["view_sync_status"])
+
+    def test_candidate_append_requires_an_existing_association_in_scope(self):
+        original = self.upsert("original")
+        foreign = self.upsert("foreign", "其他作用域的偏好")
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            with db.write_transaction(connection):
+                connection.execute(
+                    "UPDATE shared_preferences SET scope = 'PROJECT:other' WHERE pref_id = ?",
+                    (foreign["pref_id"],),
+                )
+        self.append("original-candidate")
+        before = self.preference_state()
+        for index, pref_id in enumerate(("pref_000000000000", foreign["pref_id"])):
+            with self.subTest(pref_id=pref_id):
+                request_id = f"invalid-association-{index}"
+                for _ in range(2):
+                    self.assert_pref_error("INVALID_ARGUMENT", self.append, request_id, related_pref_id=pref_id)
+                self.assert_pref_error(
+                    "IDEMPOTENCY_CONFLICT", self.append, request_id, related_pref_id=original["pref_id"],
+                )
+                self.assertEqual(before, self.preference_state())
+
+    def test_candidate_evidence_rejects_sensitive_material_and_dedupes_multiline_blocks(self):
+        first = "偏好示例\n\n已脱敏"
+        second = '仅引用占位符 password=[REDACTED] 和 Authorization: Bearer <redacted>。'
+        added = self.append("first", evidence_summary=first)
+        self.append("second", evidence_summary=second)
+        repeated = self.append("repeat", evidence_summary=first)
+        self.assertEqual((added["candidate_id"], 3, 3), (
+            repeated["candidate_id"], repeated["occurrence_count"], repeated["version"],
+        ))
+        candidate, = pref_store.candidate_list()["items"]
+        self.assertEqual(f"{first}\n\n{second}", candidate["evidence_summary"])
+
+        before = self.preference_state()
+        for index, summary in enumerate((
+            "示例 API_KEY=synthetic-test-value",
+            '示例 {"password": "synthetic only"}',
+            "Authorization: Bearer synthetic-only",
+            "仅供测试 ghp_synthetic_only",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n仅供测试\n-----END OPENSSH PRIVATE KEY-----",
+            "示例路径 /Users/synthetic/private.md",
+            "示例路径 /home/synthetic/private.md",
+            "示例路径 ~/private.md",
+            r"示例路径 C:\Users\synthetic\private.md",
+        )):
+            with self.subTest(index=index):
+                error = self.assert_pref_error(
+                    "INVALID_ARGUMENT", self.append, f"sensitive-{index}", evidence_summary=summary,
+                )
+                self.assertEqual("evidence_summary must exclude credentials, private keys and home paths",
+                                 str(error))
+                self.assertEqual({}, error.details)
+                self.assertEqual(before, self.preference_state())
+        receipts = self.rows("SELECT response_json FROM idempotency_keys WHERE request_id LIKE 'sensitive-%'")
+        self.assertEqual(9, len(receipts))
+        self.assertTrue(all("synthetic" not in response for response, in receipts))
+
+    def test_at_02_linked_modification_rechecks_both_versions_states_and_scope(self):
+        original = self.upsert("original", "原偏好")
+        linked = self.append("linked", "修改建议", related_pref_id=original["pref_id"])
+        change = self.payload(
+            "edit", "经确认的偏好", pref_id=original["pref_id"], expected_version=1,
+            source_candidate_id=linked["candidate_id"], expected_candidate_version=1,
+            source_quote=None, confirmation_note="同意按第 1 条修改。",
+        )
+        current = self.append("dedupe", "修改建议")
+        before = self.preference_state()
+        self.assert_pref_error("VERSION_CONFLICT", pref_store.pref_upsert_direct, **change)
+        self.assertEqual(before, self.preference_state())
+        self.assert_pref_error(
+            "IDEMPOTENCY_CONFLICT", pref_store.pref_upsert_direct,
+            **{**change, "expected_candidate_version": current["version"]},
+        )
+
+        updated = pref_store.pref_upsert_direct(**{
+            **change, "request_id": "edit-updated", "expected_candidate_version": current["version"],
+        })
+        self.assertEqual((original["pref_id"], 2, None, "同意按第 1 条修改。"), (
+            updated["pref_id"], updated["version"], updated["source_quote"], updated["confirmation_note"],
+        ))
+        self.assertEqual([("原偏好", 1)], self.rows(
+            "SELECT statement, pref_version FROM preference_statement_history"
+        ))
+        self.assertEqual([("MERGED_INTO_EXISTING", 3, original["pref_id"], "同意按第 1 条修改。")],
+                         self.rows("""SELECT status, version, resulting_pref_id, resolution_note
+                                      FROM preference_candidates"""))
+        self.assertIn("- 经确认的偏好", self.view.read_text(encoding="utf-8"))
+
+        rejected = self.append("rejected", "不接受的修改")
+        self.decide("reject", rejected, "REJECT")
+        pending = self.append("pending", "另一个建议")
+        before = self.preference_state()
+        invalid_attempts = (
+            ("CANDIDATE_NOT_PENDING", "stale-candidate", rejected, 2),
+            ("VERSION_CONFLICT", "stale-preference", pending, 1),
+        )
+        for code, request_id, candidate, pref_version in invalid_attempts:
+            with self.subTest(code=code):
+                self.assert_pref_error(
+                    code, pref_store.pref_upsert_direct, **{
+                        **change, "request_id": request_id, "expected_version": pref_version,
+                        "source_candidate_id": candidate["candidate_id"],
+                    },
+                )
+                self.assertEqual(before, self.preference_state())
+
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            with db.write_transaction(connection):
+                connection.execute(
+                    "UPDATE preference_candidates SET scope = 'PROJECT:other' WHERE candidate_id = ?",
+                    (pending["candidate_id"],),
+                )
+        before = self.preference_state()
+        self.assert_pref_error(
+            "UNSUPPORTED_SCOPE", pref_store.pref_upsert_direct, **{
+                **change, "request_id": "wrong-scope", "expected_version": 2,
+                "source_candidate_id": pending["candidate_id"],
+            },
+        )
+        self.assertEqual(before, self.preference_state())
+
+        still_pending = self.append("pending-after-revoke", "候选仍待审")
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            with db.write_transaction(connection):
+                connection.execute(
+                    """UPDATE shared_preferences SET status = 'REVOKED', version = 3,
+                       revoked_at = '2026-12-22T00:00:00Z' WHERE pref_id = ?""",
+                    (original["pref_id"],),
+                )
+        before = self.preference_state()
+        self.assert_pref_error(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", pref_store.pref_upsert_direct, **{
+                **change, "request_id": "revoked-target", "expected_version": 3,
+                "source_candidate_id": still_pending["candidate_id"],
+                "expected_candidate_version": still_pending["version"],
+            },
+        )
+        self.assertEqual(before, self.preference_state())
+
+    def test_at_04_candidate_pagination_filtered_count_and_partial_review(self):
+        cold = snapshot_paths(self.fixture.root)
+        self.assertEqual({"items": [], "next_cursor": None, "total_pending": 0},
+                         pref_store.candidate_list())
+        self.assertEqual(cold, snapshot_paths(self.fixture.root))
+        self.assertEqual((0, None), (pref_store.pref_read()["pending_candidate_count"],
+                                    pref_store.pref_read()["organizer_hint"]))
+        original = self.upsert("existing", "Existing")
+        view_before = snapshot_paths(self.view)
+        with patch.object(pref_store, "_now", return_value="2026-12-22T00:00:00Z"):
+            existing = self.append("existing-candidate", "Ｅｘｉｓｔｉｎｇ！")
+            fresh = self.append("fresh", "新候选")
+            third = self.append("third", "第三条候选")
+            rejected = self.append("rejected", "曾被拒绝")
+            self.decide("reject", rejected, "REJECT")
+            repeated = self.append("repeated", "曾被拒绝！")
+        self.assertEqual(view_before, snapshot_paths(self.view))
+        self.assertEqual(1, pref_store.pref_read()["view_sync_status"]["last_commit_seq"])
+        before = snapshot_paths(self.fixture.root)
+        with patch("tempfile.TemporaryDirectory", side_effect=AssertionError("list must not write")):
+            page = pref_store.candidate_list(limit=2)
+            second_page = pref_store.candidate_list(limit=2, cursor=page["next_cursor"])
+            rejected_page = pref_store.candidate_list(status="REJECTED")
+        self.assertEqual(before, snapshot_paths(self.fixture.root))
+        items = page["items"] + second_page["items"]
+        self.assertEqual(sorted(
+            (item["candidate_id"] for item in (existing, fresh, third, repeated)), reverse=True,
+        ), [item["candidate_id"] for item in items])
+        self.assertIsNone(second_page["next_cursor"])
+        self.assertEqual(4, rejected_page["total_pending"])
+        self.assertEqual([rejected["candidate_id"]],
+                         [item["candidate_id"] for item in rejected_page["items"]])
+        hints = {item["candidate_id"]: item["conflict_hints"] for item in items}
+        self.assertEqual(original["pref_id"], hints[existing["candidate_id"]]["active_pref_id"])
+        self.assertEqual(rejected["candidate_id"],
+                         hints[repeated["candidate_id"]]["rejected_candidate_id"])
+        self.assertTrue(pref_store.pref_read()["organizer_hint"])
+        invalid_anchor = json.dumps(["PENDING", "2026-12-22T00:00:00Z", "cand_ABCDEF123456"])
+        invalid_id_cursor = base64.urlsafe_b64encode(invalid_anchor.encode("ascii")).decode("ascii")
+        for args in ({"limit": 0}, {"limit": 101}, {"limit": True}, {"status": "ALL"},
+                     {"cursor": "invalid"}, {"cursor": 7}, {"cursor": invalid_id_cursor},
+                     {"status": "REJECTED", "cursor": page["next_cursor"]}):
+            with self.subTest(args=args):
+                self.assert_pref_error("INVALID_ARGUMENT", pref_store.candidate_list, **args)
+        selected = next(item for item in items if item["candidate_id"] == fresh["candidate_id"])
+        accepted = self.decide(
+            "accept", selected, final_statement="确认后的正式表述",
+            user_confirmation_note="同意这条修改后的表述。",
+        )
+        self.assertEqual("ACCEPTED", accepted["status"])
+        self.assertEqual(3, pref_store.candidate_list()["total_pending"])
+        self.assertEqual(
+            {item["candidate_id"] for item in (existing, third, repeated)},
+            {item["candidate_id"] for item in pref_store.candidate_list()["items"]},
+        )
+        self.assertEqual([("确认后的正式表述", "CANDIDATE_CONFIRMED", None, "同意这条修改后的表述。")],
+                         self.rows("""SELECT statement, origin_type, source_quote, confirmation_note
+                                      FROM shared_preferences WHERE pref_id = ?""",
+                                   (accepted["resulting_pref_id"],)))
+        before = self.preference_state()
+        self.assertEqual(accepted, self.decide(
+            "accept", selected, final_statement="确认后的正式表述",
+            user_confirmation_note="同意这条修改后的表述。",
+        ))
+        self.assert_pref_error(
+            "IDEMPOTENCY_CONFLICT", self.decide, "accept", selected, final_statement="改写",
+            user_confirmation_note="同意这条修改后的表述。",
+        )
+        self.assert_pref_error(
+            "IDEMPOTENCY_CONFLICT", self.decide, "accept", selected, final_statement="",
+            user_confirmation_note="同意这条修改后的表述。",
+        )
+        self.assert_pref_error(
+            "IDEMPOTENCY_CONFLICT", self.decide, "accept", selected,
+            final_statement="确认后的正式表述", user_confirmation_note="",
+        )
+        self.assert_pref_error(
+            "INVALID_ARGUMENT", self.decide, "accept", selected, final_statement=123,
+            user_confirmation_note="同意这条修改后的表述。",
+        )
+        self.assert_pref_error("CANDIDATE_NOT_PENDING", self.decide, "reject-late", selected, "REJECT")
+        self.assertEqual(before, self.preference_state())
+        merge_view = snapshot_paths(self.view)
+        merged = self.decide("merge", existing, user_confirmation_note="同意归并到已有偏好。")
+        self.assertEqual(("MERGED_INTO_EXISTING", original["pref_id"]),
+                         (merged["status"], merged["resulting_pref_id"]))
+        self.assertEqual(view_before.keys(), merge_view.keys())
+        self.assertEqual(merge_view, snapshot_paths(self.view))
+        self.assertEqual([("Existing", 1)], self.rows(
+            "SELECT statement, version FROM shared_preferences WHERE pref_id = ?", (original["pref_id"],),
+        ))
+
+    def test_at_04_confirmation_validation_version_and_oldest_pending_hint(self):
+        with patch.object(pref_store, "_now", return_value="2026-12-15T00:00:00.000000Z"):
+            old = self.append("old", "旧待审候选")
+        with patch.object(pref_store, "_now", return_value="2026-12-22T00:00:00.000000Z"):
+            self.assertIsNone(pref_store.pref_read()["organizer_hint"])
+            self.append("repeat", "旧待审候选")
+        with patch.object(pref_store, "_now", return_value="2026-12-22T00:00:00.000001Z"):
+            before = snapshot_paths(self.fixture.root)
+            read = pref_store.pref_read()
+            self.assertEqual(1, read["pending_candidate_count"])
+            self.assertTrue(read["organizer_hint"])
+            self.assertEqual(before, snapshot_paths(self.fixture.root))
+        self.assert_pref_error("INVALID_ARGUMENT", self.decide, "missing-note", old)
+        before = self.preference_state()
+        self.assert_pref_error("VERSION_CONFLICT", self.decide, "stale", old, "REJECT")
+        self.assertEqual(before, self.preference_state())
+
+    def test_at_04_revoked_current_history_association_and_recheck_precede_merge(self):
+        prior = self.upsert("prior", "后来撤销的旧表述")
+        self.upsert("rename", "撤销时的表述", pref_id=prior["pref_id"], expected_version=1)
+        active = self.upsert("active", "后来撤销的旧表述")
+        historical = self.append("historical", "后来撤销的旧表述")
+        self.assertEqual(active["pref_id"], historical["conflict_hints"]["active_pref_id"])
+        self.assertIsNone(historical["conflict_hints"]["revoked_pref_id"])
+
+        # Story 2.3 owns the public revoke transition. Seed its relevant result.
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            with db.write_transaction(connection):
+                connection.execute(
+                    """UPDATE shared_preferences SET status = 'REVOKED', version = 3,
+                       revoked_at = '2026-12-22T00:00:00Z' WHERE pref_id = ?""",
+                    (prior["pref_id"],),
+                )
+        related = self.append("related", "正文不同", related_pref_id=prior["pref_id"])
+        current = self.append("current", "撤销时的表述")
+        alternative = self.append("alternative", "与撤销无关的候选")
+        for row in (related, current):
+            self.assertEqual(prior["pref_id"], row["conflict_hints"]["revoked_pref_id"])
+        hints = {row["candidate_id"]: row["conflict_hints"] for row in pref_store.candidate_list()["items"]}
+        self.assertEqual(prior["pref_id"], hints[historical["candidate_id"]]["revoked_pref_id"])
+        self.assertEqual(active["pref_id"], hints[historical["candidate_id"]]["active_pref_id"])
+        before = self.preference_state()
+        for index, (candidate, fields) in enumerate((
+            (historical, {}), (related, {}), (current, {}),
+            (alternative, {"final_statement": "后来撤销的旧表述"}),
+        )):
+            with self.subTest(index=index):
+                conflict = self.assert_pref_error(
+                    "REVOKED_MATCH_REQUIRES_CONFIRMATION", self.decide, f"blocked-{index}", candidate,
+                    user_confirmation_note="同意这一条。", **fields,
+                )
+                self.assertEqual(prior["pref_id"], conflict.details["pref_id"])
+                self.assertEqual(3, conflict.details["current_version"])
+                self.assertEqual(before, self.preference_state())
+        for index, (statement, candidate) in enumerate((
+            ("新正文", related), ("后来撤销的旧表述", alternative),
+        )):
+            self.assert_pref_error(
+                "REVOKED_MATCH_REQUIRES_CONFIRMATION", self.upsert, f"blocked-edit-{index}", statement,
+                pref_id=active["pref_id"], expected_version=1, source_candidate_id=candidate["candidate_id"],
+                expected_candidate_version=candidate["version"],
+            )
+            self.assertEqual(before, self.preference_state())
 
     def test_direct_receipt_and_current_preference_preserve_verbatim_input(self):
         original = self.upsert("original", "  保留原文。  ")
