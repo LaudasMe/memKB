@@ -505,6 +505,7 @@ class VaultTests(unittest.TestCase):
             targets("SQLite 记忆"),
         )
         self.assertEqual(["10-research/one.md"], targets("QLit 记", tags=["tagA", "tagB"], doc_type="research"))
+        self.assertEqual(["10-research/one.md"], targets("识"))
         self.assertEqual([], targets("SQLite", tags=["tag"]))
         self.assertEqual(["10-research/one.md"], targets("SQLite 记忆", limit=1))
         for literal in ('%', '_', '[', '"', '\\', 'e_"[', '100%', '标识'):
