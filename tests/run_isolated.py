@@ -14,7 +14,7 @@ def main():
         sys.path.insert(0, str(REPO))
         suite = unittest.defaultTestLoader.discover(str(TESTS))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        return 0 if result.wasSuccessful() else 1
+        return 0 if result.wasSuccessful() and not result.skipped else 1
 
     with isolated_workspace() as workspace:
         completed = workspace.run(

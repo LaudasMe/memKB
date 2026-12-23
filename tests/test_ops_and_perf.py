@@ -747,11 +747,22 @@ sys.path.insert(0, sys.argv[1])
 for module in sys.argv[2:]:
     importlib.import_module(module)
 """
+        nested_modules = [
+            path.relative_to(REPO / "memkb").as_posix()
+            for path in (REPO / "memkb").rglob("*.py")
+            if path.parent != REPO / "memkb"
+        ]
+        self.assertEqual([], nested_modules)
         modules = sorted(
             "memkb" if path.stem == "__init__" else f"memkb.{path.stem}"
             for path in (REPO / "memkb").glob("*.py")
         )
-        self.assertEqual(12, len(modules))
+        required = {
+            "memkb", "memkb.__main__", "memkb.cli", "memkb.contracts",
+            "memkb.db", "memkb.kb_draft", "memkb.kb_parser", "memkb.kb_store",
+            "memkb.mcp_server", "memkb.ops", "memkb.pref_store", "memkb.runtime",
+        }
+        self.assertTrue(required.issubset(modules), sorted(required - set(modules)))
         result = fixture.run([sys.executable, "-I", "-B", "-c", script, str(REPO), *modules])
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual(before, snapshot_paths(fixture.root, REPO / "memkb"))
