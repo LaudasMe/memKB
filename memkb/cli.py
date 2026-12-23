@@ -79,6 +79,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops._RESTORE_WARNING}")
     restore.add_argument("--from", dest="source", required=True, metavar="FILE")
     restore.add_argument("--confirm", action="store_true")
+    purge = commands.add_parser("purge-pref", help=f"permanently clear one preference. {ops._PURGE_BACKUP_WARNING}")
+    purge.add_argument("--pref-id", required=True, metavar="ID")
+    purge.add_argument("--confirm", action="store_true")
     commands.add_parser("reindex", help="rebuild the derived knowledge index from the Vault")
     commands.add_parser("vault-snapshot", help="explicitly commit the current Vault to its local Git repository")
     _add_business_commands(commands)
@@ -110,14 +113,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not arguments["dry_run"]:
                 print(ops.print_config())
                 print(json.dumps(ops.doctor(), indent=2, ensure_ascii=False))
-        elif command in ("backup", "restore", "reindex", "vault-snapshot"):
+        elif command in ("backup", "restore", "purge-pref", "reindex", "vault-snapshot"):
             operation = {
                 "backup": ops.backup, "restore": ops.restore, "reindex": kb_store.reindex,
-                "vault-snapshot": ops.vault_snapshot,
+                "vault-snapshot": ops.vault_snapshot, "purge-pref": ops.purge_pref,
             }[command]
             if command == "restore" and arguments["confirm"]:
                 print(ops._RESTORE_WARNING, file=sys.stderr)
-            print(json.dumps(operation(**arguments), ensure_ascii=False))
+            result = operation(**arguments)
+            print(json.dumps(result, ensure_ascii=False))
+            if command == "purge-pref" and result["status"] == "maintenance_pending":
+                return 1
         else:
             tool = arguments.pop("tool")
             source = arguments.pop("arguments_json", None)

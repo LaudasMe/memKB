@@ -173,6 +173,25 @@ _SCHEMA = (
         updated_at TEXT NOT NULL
     )""",
 )
+_PURGE_REQUESTS = "purged_preference_requests"
+_PURGE_PROGRESS = "preference_purge_progress"
+_PURGE_TABLES = {_PURGE_REQUESTS, _PURGE_PROGRESS}
+_PURGE_SCHEMA = (
+    f"""CREATE TABLE IF NOT EXISTS {_PURGE_REQUESTS} (
+        request_digest TEXT NOT NULL PRIMARY KEY
+    )""",
+    f"""CREATE TABLE IF NOT EXISTS {_PURGE_PROGRESS} (
+        target_digest TEXT NOT NULL PRIMARY KEY,
+        next_step TEXT NOT NULL CHECK (next_step IN ('view', 'vacuum', 'wal')),
+        history INTEGER NOT NULL,
+        candidates INTEGER NOT NULL,
+        receipts INTEGER NOT NULL
+    )""",
+)
+
+
+def _purge_digest(kind, value):
+    return hashlib.sha256(f"memkb:purge:{kind}\0{value}".encode("utf-8")).hexdigest()
 
 
 def _now():
@@ -220,7 +239,7 @@ def _normalized_statement(name, statement):
 
 def initialize_schema(connection, *, view_seed=0):
     """Create the schema inside the caller's explicit write transaction."""
-    for statement in _SCHEMA:
+    for statement in (*_SCHEMA, *_PURGE_SCHEMA):
         connection.execute(statement)
     connection.execute(
         """INSERT OR IGNORE INTO view_sync_meta(view_name, last_commit_seq, updated_at)
@@ -263,11 +282,16 @@ def validate_database(connection):
         initialize_schema(expected)
         required_objects = set(expected.execute(objects_sql))
         required_columns = set(expected.execute(columns_sql))
+    existing_objects = set(map(tuple, connection.execute(objects_sql)))
+    if not any(name in _PURGE_TABLES for _, name, _ in existing_objects):
+        # Story 5.1 backups and live stores predate the optional purge tables.
+        required_objects = {row for row in required_objects if row[2] not in _PURGE_TABLES}
+        required_columns = {row for row in required_columns if row[0] not in _PURGE_TABLES}
     required_tables = {name for kind, name, _ in required_objects if kind == "table"}
     if [row[0] for row in connection.execute("PRAGMA quick_check")] != ["ok"]:
         raise sqlite3.DatabaseError("Preference database failed its integrity check")
     if (
-        not required_objects.issubset(map(tuple, connection.execute(objects_sql)))
+        not required_objects.issubset(existing_objects)
         or not required_columns.issubset(map(tuple, connection.execute(columns_sql)))
         or connection.execute(_VIEW_META_SQL, (VIEW_NAME,)).fetchone() is None
     ):
@@ -403,6 +427,11 @@ def _canonical_json(value):
 
 def _idempotent_result(connection, request_id, operation, payload, apply):
     """Persist a business outcome. The callback validates before its first mutation."""
+    if connection.execute(
+        f"SELECT 1 FROM {_PURGE_REQUESTS} WHERE request_digest = ?",
+        (_purge_digest("request", request_id),),
+    ).fetchone() is not None:
+        raise MemKBError("REQUEST_PURGED", "This request was invalidated by a preference purge")
     payload_hash = hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
     previous = connection.execute(
         "SELECT operation, payload_hash, outcome_status, response_json FROM idempotency_keys "
@@ -579,6 +608,209 @@ def _advance_view(connection, now):
     )
 
 
+_RECEIPT_PREF_IDS = {"pref_id", "related_pref_id", "resulting_pref_id", "active_pref_id",
+                     "revoked_pref_id", "confirm_revoked_pref_id"}
+_RECEIPT_CANDIDATE_IDS = {"candidate_id", "source_candidate_id", "rejected_candidate_id"}
+_RECEIPT_STATEMENTS = {"statement", "normalized_statement", "proposed_statement",
+                       "final_statement", "matched_statement"}
+
+
+def _affected_receipt(value, pref_id, candidates, statements, literals, retained_statements):
+    if isinstance(value, list):
+        return any(_affected_receipt(item, pref_id, candidates, statements, literals, retained_statements)
+                   for item in value)
+    if not isinstance(value, dict):
+        return False
+    retained = set()
+    attributed_to_other_preference = False
+    for key in ("pref_id", "candidate_id", "resulting_pref_id"):
+        identifier = value.get(key)
+        if isinstance(identifier, str) and identifier in retained_statements:
+            retained.update(retained_statements[identifier])
+            attributed_to_other_preference |= key != "candidate_id"
+    for field, item in value.items():
+        if isinstance(item, str):
+            if (
+                (field in _RECEIPT_PREF_IDS and item == pref_id)
+                or (field in _RECEIPT_CANDIDATE_IDS and item in candidates)
+                or (field in _RECEIPT_STATEMENTS and normalize_statement(item) in statements - retained)
+                or (field == "message" and item == f"Unknown preference: {pref_id}")
+                or (not attributed_to_other_preference and item in literals.get(field, ()))
+            ):
+                return True
+        elif _affected_receipt(item, pref_id, candidates, statements, literals, retained_statements):
+            return True
+    return False
+
+
+def _delete_preference_records(connection, preference, digest, disk_sequence):
+    pref_id, scope = preference["pref_id"], preference["scope"]
+    history = connection.execute(
+        "SELECT normalized_statement FROM preference_statement_history WHERE pref_id = ?", (pref_id,),
+    ).fetchall()
+    statements = {preference["normalized_statement"], *(row[0] for row in history)}
+    retained_statements = {}
+    for row in connection.execute(
+        """SELECT pref_id, normalized_statement FROM shared_preferences WHERE scope = ? AND pref_id <> ?
+           UNION SELECT pref_id, normalized_statement FROM preference_statement_history WHERE scope = ? AND pref_id <> ?""",
+        (scope, pref_id, scope, pref_id),
+    ):
+        retained = retained_statements.setdefault(row["pref_id"], set())
+        if row["normalized_statement"] in statements:
+            retained.add(row["normalized_statement"])
+    linked_candidates = set()
+    retained_candidate_supersessions = {}
+    for row in connection.execute(
+        """SELECT candidate_id, scope, normalized_statement, related_pref_id, resulting_pref_id, status, resolved_at
+           FROM preference_candidates WHERE scope = ? OR related_pref_id = ? OR resulting_pref_id = ?""",
+        (scope, pref_id, pref_id),
+    ):
+        candidate = row["candidate_id"]
+        related = (row["related_pref_id"], row["resulting_pref_id"])
+        if pref_id in related:
+            linked_candidates.add(candidate)
+        elif row["scope"] == scope and row["normalized_statement"] in statements:
+            if any(row["normalized_statement"] in retained_statements.get(other, ()) for other in related):
+                # Keep wording that also belongs to the explicitly associated preference.
+                retained_statements[candidate] = {row["normalized_statement"]}
+                if row["status"] == "SUPERSEDED":
+                    retained_candidate_supersessions[candidate] = row["resolved_at"]
+            else:
+                linked_candidates.add(candidate)
+    # Common quotes and confirmation phrases can belong to more than one preference.
+    # Match them as receipt content only when they are specific to the target.
+    literals = {}
+    for field in ("source_quote", "confirmation_note"):
+        value = preference[field]
+        if value and connection.execute(
+            f"SELECT 1 FROM shared_preferences WHERE pref_id <> ? AND {field} = ? LIMIT 1",
+            (pref_id, value),
+        ).fetchone() is None:
+            literals[field] = {value}
+
+    affected_requests = []
+    target_revocations = {preference["revoked_at"]} - {None}
+    for request_id, operation, outcome, response_json in connection.execute(
+        "SELECT request_id, operation, outcome_status, response_json FROM idempotency_keys"
+    ):
+        response = json.loads(response_json)
+        if (operation == "pref_revoke" and outcome == "APPLIED" and isinstance(response, dict)
+                and response.get("pref_id") == pref_id
+                and isinstance(response.get("revoked_at"), str)):
+            target_revocations.add(response["revoked_at"])
+        if (
+            request_id == pref_id or request_id in linked_candidates
+            or normalize_statement(request_id) in statements
+            or _affected_receipt(response, pref_id, linked_candidates, statements, literals, retained_statements)
+        ):
+            affected_requests.append(request_id)
+    connection.executemany(
+        f"INSERT OR IGNORE INTO {_PURGE_REQUESTS} (request_digest) VALUES (?)",
+        ((_purge_digest("request", key),) for key in affected_requests),
+    )
+    connection.executemany("DELETE FROM idempotency_keys WHERE request_id = ?",
+                           ((key,) for key in affected_requests))
+    connection.executemany("DELETE FROM preference_candidates WHERE candidate_id = ?",
+                           ((key,) for key in linked_candidates))
+    # Revocation can supersede a same-text candidate linked to another preference.
+    # Its resolution timestamp identifies the originating revoke transaction.
+    connection.executemany(
+        "UPDATE preference_candidates SET resolution_note = NULL WHERE candidate_id = ?",
+        ((key,) for key, revoked_at in retained_candidate_supersessions.items() if revoked_at in target_revocations),
+    )
+    connection.execute("DELETE FROM preference_statement_history WHERE pref_id = ?", (pref_id,))
+    connection.execute("DELETE FROM shared_preferences WHERE pref_id = ?", (pref_id,))
+    connection.execute(
+        "UPDATE view_sync_meta SET last_commit_seq = MAX(last_commit_seq, ?) + 1, last_error = NULL, updated_at = ? "
+        "WHERE view_name = ?",
+        (disk_sequence, _now(), VIEW_NAME),
+    )
+    connection.execute(
+        f"INSERT INTO {_PURGE_PROGRESS} (target_digest, next_step, history, candidates, receipts) "
+        "VALUES (?, 'view', ?, ?, ?)",
+        (digest, len(history), len(linked_candidates), len(affected_requests)),
+    )
+
+
+def _purge_database_files(root):
+    files = db._database_files(root, DATABASE)
+    if any(info is not None and info.st_nlink != 1 for info in files.values()):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", "Preference purge requires private SQLite files")
+    return files
+
+
+def begin_preference_purge(paths, state_lock, pref_id):
+    """Find an unfinished purge or atomically delete the target and register maintenance."""
+    root = paths.state_root
+    if state_lock is None or _purge_database_files(root)[""] is None:
+        return None
+    tables, preferences = db.read_snapshot(root, DATABASE, (
+        ("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", (_PURGE_PROGRESS,)),
+        ("SELECT 1 FROM shared_preferences WHERE pref_id = ?", (pref_id,)),
+    ), state_lock=state_lock)
+    digest = _purge_digest("target", pref_id)
+    progress_query = f"SELECT * FROM {_PURGE_PROGRESS} WHERE target_digest = ?"
+    if tables:
+        progress, = db.read_snapshot(root, DATABASE, ((progress_query, (digest,)),), state_lock=state_lock)
+        if progress:
+            return progress[0]
+    if not preferences:
+        return None
+    disk_sequence = _view_seed(paths)
+    with db.write_connection(root, DATABASE, create=False, state_lock=state_lock) as connection:
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA secure_delete=ON")
+        with db.write_transaction(connection):
+            preference = connection.execute(
+                "SELECT * FROM shared_preferences WHERE pref_id = ?", (pref_id,),
+            ).fetchone()
+            if preference is None:
+                return None
+            initialize_schema(connection)
+            _delete_preference_records(connection, preference, digest, disk_sequence)
+            return dict(connection.execute(progress_query, (digest,)).fetchone())
+
+
+def purge_view_snapshot(paths, state_lock):
+    with db.write_connection(paths.state_root, DATABASE, create=False, state_lock=state_lock) as connection:
+        return view_snapshot(connection)
+
+
+def purge_step_completed(paths, state_lock, digest, next_step):
+    with db.write_connection(paths.state_root, DATABASE, create=False, state_lock=state_lock) as connection:
+        connection.execute("PRAGMA synchronous=FULL")
+        with db.write_transaction(connection):
+            connection.execute(
+                f"UPDATE {_PURGE_PROGRESS} SET next_step = ? WHERE target_digest = ?", (next_step, digest),
+            )
+
+
+def vacuum_after_purge(paths, state_lock):
+    root = paths.state_root
+    _purge_database_files(root)
+    with db.write_connection(root, DATABASE, create=False, state_lock=state_lock) as connection:
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("VACUUM")
+
+
+def finish_preference_purge(paths, state_lock, digest):
+    root = paths.state_root
+    _purge_database_files(root)
+    with db.write_connection(root, DATABASE, create=False, state_lock=state_lock) as connection:
+        connection.execute("PRAGMA synchronous=FULL")
+        if tuple(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) != (0, 0, 0):
+            raise sqlite3.OperationalError("SQLite could not truncate the preference WAL")
+        # An interruption before this commit leaves the progress row available
+        # for retry. After it, any new WAL frames contain only purge metadata.
+        with db.write_transaction(connection):
+            connection.execute(f"DELETE FROM {_PURGE_PROGRESS} WHERE target_digest = ?", (digest,))
+        # A reader can retain the new, non-sensitive frames without undoing the scrub.
+        with suppress(sqlite3.OperationalError):
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
+
 def _apply_direct(connection, payload):
     _check_revoked_confirmation_pair(payload)
     statement = payload["statement"]
@@ -678,7 +910,7 @@ def _record_view_status(connection, sequence, warning=None):
             )
 
 
-def refresh_view(paths, snapshot, *, state_lock=None, restoring=False):
+def refresh_view(paths, snapshot, *, state_lock=None, restoring=False, force=False):
     """Publish an already committed snapshot, returning a warning on failure."""
     try:
         with db.write_connection(
@@ -690,9 +922,10 @@ def refresh_view(paths, snapshot, *, state_lock=None, restoring=False):
                     raise MemKBError("PATH_BOUNDARY_VIOLATION", "Expected a real views directory")
                 directory.mkdir(exist_ok=True)
                 disk_sequence = _view_sequence(paths)
-                if restoring and (disk_sequence or 0) > snapshot.sequence:
-                    raise MemKBError("RESTORE_FAILED", "The view advanced past the restore sequence")
-                if restoring or disk_sequence is None or disk_sequence < snapshot.sequence:
+                if (restoring or force) and (disk_sequence or 0) > snapshot.sequence:
+                    code = "RESTORE_FAILED" if restoring else "VIEW_SYNC_FAILED"
+                    raise MemKBError(code, "The view advanced past the requested sequence")
+                if restoring or force or disk_sequence is None or disk_sequence < snapshot.sequence:
                     header = f"<!-- memkb commit sequence: {snapshot.sequence} -->\n"
                     atomic_replace_text(paths.state_root, VIEW_PATH, header + snapshot.markdown)
                 _record_view_status(connection, max(snapshot.sequence, disk_sequence or 0))

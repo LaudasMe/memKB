@@ -7,6 +7,7 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from uuid import UUID
 
 from helpers import REPO, WorkspaceFixture, isolated_workspace, snapshot_paths
 from memkb import cli as memkb_cli
-from memkb import kb_draft, kb_store, ops, runtime
+from memkb import db, kb_draft, kb_store, ops, pref_store, runtime
 
 
 KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
@@ -1229,6 +1230,248 @@ class RecoveryTests(unittest.TestCase):
             "pref", "upsert", "--request-id", request, "--statement", statement,
             "--source-quote", statement, "--source-client", "cli",
         )
+
+    def test_purge_requires_confirmation_and_a_live_target_without_any_writes(self):
+        target = self.set_preference("Synthetic preference for refusal", "purge-refusal")["pref_id"]
+        self.output("backup", "--out", self.manifest.parent)
+        before = snapshot_paths(self.ws.root)
+        self.assertIn("CONFIRMATION_REQUIRED", self.result("purge-pref", "--pref-id", target).stderr)
+        self.assertIn("INVALID_ARGUMENT", self.result("purge-pref", "--confirm").stderr)
+        response = self.output("purge-pref", "--pref-id", "pref_000000000000", "--confirm")
+        self.assertEqual(("not_found", False), (response["status"], response["deleted"]))
+        self.assertEqual(before, snapshot_paths(self.ws.root))
+
+        self.preference.unlink()
+        before = snapshot_paths(self.ws.root)
+        response = self.output("purge-pref", "--pref-id", target, "--confirm")
+        self.assertEqual(("not_found", False), (response["status"], response["deleted"]))
+        self.assertEqual(before, snapshot_paths(self.ws.root))
+        cold = self.ws.root / "absent-state"
+        result = self.ws.run([str(self.ws.entry), "purge-pref", "--pref-id", target, "--confirm"],
+                             env={**self.ws.env, "MEMKB_ROOT": str(cold)})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("not_found", json.loads(result.stdout)["status"])
+        self.assertFalse(cold.exists())
+
+    def test_purge_removes_current_sqlite_and_view_residue_preserving_5_1_backups(self):
+        old_statement = "Synthetic prior sensitive marker 93d2"
+        new_statement = "Synthetic latest sensitive marker 0fd1"
+        request = "synthetic-request-a542"
+        target = self.set_preference(old_statement, request)["pref_id"]
+        self.output("pref", "upsert", "--request-id", "synthetic-edit-4a7c", "--pref-id", target,
+                    "--expected-version", 1, "--statement", new_statement,
+                    "--source-quote", "Synthetic current user quote edaa", "--source-client", "cli")
+        evidence = "Synthetic candidate evidence 7791"
+        candidate = self.output("candidate", "append", "--request-id", "synthetic-candidate-3cce",
+                                "--related-pref-id", target, "--proposed-statement", "Synthetic suggestion 5be1",
+                                "--evidence-summary", evidence, "--source-client", "cli")
+        retained = self.set_preference("Synthetic unrelated retained preference", "keep-after-purge")
+        self.output(*self.draft_args)
+        # A Story 5.1 preference database has neither optional purge table.
+        with closing(sqlite3.connect(self.preference)) as connection, connection:
+            for table in pref_store._PURGE_TABLES:
+                connection.execute(f"DROP TABLE {table}")
+        self.output("backup", "--out", self.manifest.parent)
+        recovery = self.output("restore", "--from", self.manifest, "--confirm")
+        previous = Path(recovery["previous_backup"]).parent
+        backups = snapshot_paths(self.manifest.parent, previous)
+        orphan = self.view.parent / f".USER.md.123.{('a' * 32)}.tmp"
+        orphan.write_bytes(self.view.read_bytes())
+        keep = self.view.parent / "unrelated.tmp"
+        keep.write_text("Synthetic unrelated file")
+        vault = snapshot_paths(self.ws.vault)
+        draft = snapshot_paths(self.drafts)
+        markers = (old_statement, new_statement, target, candidate["candidate_id"], request, evidence,
+                   "Synthetic current user quote edaa", "Synthetic suggestion 5be1")
+
+        result = self.output("purge-pref", "--pref-id", target, "--confirm")
+        self.assertEqual(("complete", True, []), (result["status"], result["deleted"], result["pending_steps"]))
+        self.assertEqual({"preferences": 1, "history": 1, "candidates": 1, "receipts": 3}, result["affected"])
+        self.assertIn("Existing backups may still contain", result["backup_warning"])
+        self.assertFalse(orphan.exists())
+        self.assertEqual("Synthetic unrelated file", keep.read_text())
+        for path in self.preference.parent.glob("preferences.sqlite*"):
+            for marker in markers:
+                self.assertNotIn(marker.encode(), path.read_bytes(), path.name)
+        wal = self.preference.with_name(self.preference.name + "-wal")
+        self.assertFalse(wal.exists() and wal.stat().st_size)
+        self.assertFalse(self.preference.with_name(self.preference.name + "-journal").exists())
+        for marker in markers:
+            self.assertNotIn(marker, self.view.read_text())
+        for directory in (self.manifest.parent, previous):
+            with closing(sqlite3.connect(f"{(directory / self.preference.name).as_uri()}?immutable=1", uri=True)) as copy:
+                self.assertEqual((new_statement,), copy.execute(
+                    "SELECT statement FROM shared_preferences WHERE pref_id = ?", (target,),
+                ).fetchone())
+        self.assertEqual(backups, snapshot_paths(self.manifest.parent, previous))
+        self.assertEqual(vault, snapshot_paths(self.ws.vault))
+        self.assertEqual(draft, snapshot_paths(self.drafts))
+        live = self.output("pref", "read", "--render-markdown")
+        self.assertEqual([retained["pref_id"]], [row["pref_id"] for row in live["preferences"]])
+        self.assertTrue(live["view_sync_status"]["up_to_date"])
+        self.assertEqual(live["markdown"], self.view.read_text().split("\n", 1)[1])
+
+        clean = self.ws.root / "after-cleaning"
+        self.output("backup", "--out", clean)
+        self.output("restore", "--from", clean / "manifest.json", "--confirm")
+        replay = self.result("pref", "upsert", "--request-id", request, "--statement", old_statement,
+                             "--source-quote", old_statement, "--source-client", "cli")
+        self.assertEqual(1, replay.returncode)
+        self.assertIn("REQUEST_PURGED", replay.stderr)
+        self.assertTrue(all(marker not in replay.stderr for marker in markers))
+        before = snapshot_paths(self.ws.root)
+        self.assertEqual("not_found", self.output("purge-pref", "--pref-id", target, "--confirm")["status"])
+        self.assertEqual(before, snapshot_paths(self.ws.root))
+
+    def test_purge_resumes_view_vacuum_and_locked_wal_across_processes(self):
+        marker = "Synthetic interrupted purge 7f96"
+        target = self.set_preference(marker, "purge-interrupted")["pref_id"]
+        args = ["purge-pref", "--pref-id", target, "--confirm"]
+        with patch.object(pref_store, "atomic_replace_text", side_effect=OSError("injected view failure")):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(1, memkb_cli.main(args))
+            pending = json.loads(output.getvalue())
+        self.assertEqual(("maintenance_pending", True, ["view", "vacuum", "wal"]),
+                         (pending["status"], pending["deleted"], pending["pending_steps"]))
+        self.assertIn(marker, self.view.read_text())
+        self.assertEqual([], self.output("pref", "read")["preferences"])
+
+        script = """
+import sqlite3
+import sys
+from contextlib import closing, contextmanager
+sys.path.insert(0, sys.argv[1])
+from memkb import cli, db, pref_store
+vacuum = pref_store.vacuum_after_purge
+def locked_vacuum(paths, lock):
+    statements = []
+    write_connection = db.write_connection
+    @contextmanager
+    def traced_connection(*args, **kwargs):
+        with write_connection(*args, **kwargs) as connection:
+            connection.set_trace_callback(statements.append)
+            yield connection
+    with closing(sqlite3.connect(paths.state_root / pref_store.DATABASE)) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        db.BUSY_TIMEOUT_MS = 50
+        db.write_connection = traced_connection
+        try:
+            vacuum(paths, lock)
+        finally:
+            db.write_connection = write_connection
+            assert 'VACUUM' in statements, statements
+pref_store.vacuum_after_purge = locked_vacuum
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
+        result = self.ws.run([sys.executable, "-I", "-B", "-c", script, str(REPO), *args])
+        self.assertEqual(1, result.returncode, result.stderr)
+        retried = json.loads(result.stdout)
+        self.assertEqual(["vacuum", "wal"], retried["pending_steps"])
+        self.assertEqual(pending["affected"], retried["affected"])
+        self.assertNotIn(marker, self.view.read_text())
+
+        latest = "Synthetic preference committed between purge attempts"
+        with patch.object(pref_store, "atomic_replace_text", side_effect=OSError("injected view failure")):
+            written = pref_store.pref_upsert_direct(request_id="between-purge-attempts", statement=latest,
+                                                     source_quote=latest, source_client="cli")
+            self.assertIn("view_sync_warning", written)
+            self.assertNotIn(latest, self.view.read_text())
+            view_pending = ops.purge_pref(pref_id=target, confirm=True)
+        self.assertEqual(["view", "vacuum", "wal"], view_pending["pending_steps"])
+
+        finish = pref_store.finish_preference_purge
+
+        with closing(sqlite3.connect(self.preference, isolation_level=None)) as reader, \
+                patch.object(db, "BUSY_TIMEOUT_MS", 50):
+            def hold_sqlite_reader(paths, lock, digest):
+                reader.execute("UPDATE view_sync_meta SET updated_at = '2001-01-01T00:00:00Z'")
+                reader.execute("BEGIN")
+                reader.execute("SELECT updated_at FROM view_sync_meta").fetchall()
+                finish(paths, lock, digest)
+
+            with patch.object(pref_store, "finish_preference_purge", side_effect=hold_sqlite_reader):
+                wal_pending = ops.purge_pref(pref_id=target, confirm=True)
+            before_busy_retry = snapshot_paths(self.ws.state)
+            with self.assertRaisesRegex(runtime.MemKBError, "previous committed deletion remains") as blocked:
+                ops.purge_pref(pref_id=target, confirm=True)
+            self.assertEqual("PURGE_BUSY", blocked.exception.code)
+            self.assertEqual(before_busy_retry, snapshot_paths(self.ws.state))
+        self.assertEqual(["wal"], wal_pending["pending_steps"])
+        self.assertEqual(pending["affected"], wal_pending["affected"])
+        self.assertIn(latest, self.view.read_text())
+        self.assertEqual("complete", self.output(*args)["status"])
+        self.assertNotIn(marker.encode(), self.preference.read_bytes())
+        wal = self.preference.with_name(self.preference.name + "-wal")
+        self.assertFalse(wal.exists() and wal.stat().st_size)
+
+    def test_purge_recovers_after_kill_during_wal_progress_deletion(self):
+        marker = "Synthetic final WAL transaction crash 9791"
+        target = self.set_preference(marker, "purge-killed-in-wal")["pref_id"]
+        args = ("purge-pref", "--pref-id", target, "--confirm")
+        script = """
+import os
+import signal
+import sys
+from contextlib import contextmanager
+sys.path.insert(0, sys.argv[1])
+from memkb import cli, db, pref_store
+finish = pref_store.finish_preference_purge
+transaction = db.write_transaction
+
+@contextmanager
+def interrupt(connection):
+    with transaction(connection):
+        yield
+        os.kill(os.getpid(), signal.SIGKILL)
+
+def interrupt_finish(*args):
+    db.write_transaction = interrupt
+    finish(*args)
+
+pref_store.finish_preference_purge = interrupt_finish
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
+        killed = self.ws.run([sys.executable, "-I", "-B", "-c", script, str(REPO), *args])
+        self.assertEqual(-signal.SIGKILL, killed.returncode, killed.stderr)
+        self.assertFalse(self.preference.with_name(self.preference.name + "-journal").exists())
+        for path in self.ws.state.glob("preferences.sqlite*"):
+            self.assertNotIn(marker.encode(), path.read_bytes())
+        with closing(sqlite3.connect(self.preference)) as recovery:
+            self.assertEqual(("wal",), recovery.execute("PRAGMA journal_mode").fetchone())
+            self.assertEqual([("wal",)], recovery.execute(
+                f"SELECT next_step FROM {pref_store._PURGE_PROGRESS}",
+            ).fetchall())
+        self.assertEqual("complete", self.output(*args)["status"])
+        with closing(sqlite3.connect(self.preference)) as ready:
+            self.assertEqual(("wal",), ready.execute("PRAGMA journal_mode").fetchone())
+            self.assertEqual([], ready.execute(f"SELECT * FROM {pref_store._PURGE_PROGRESS}").fetchall())
+        self.assertEqual("not_found", self.output(*args)["status"])
+
+    def test_purge_completion_allows_reader_to_pin_only_new_wal_metadata(self):
+        marker = "Synthetic checkpoint metadata fixture 580c"
+        target = self.set_preference(marker, "purge-optional-checkpoint")["pref_id"]
+        wal = self.preference.with_name(self.preference.name + "-wal")
+        finish = pref_store.finish_preference_purge
+        transaction = db.write_transaction
+
+        def hold_reader_after_commit(*args):
+            with closing(sqlite3.connect(self.preference, isolation_level=None)) as reader, \
+                    patch.object(db, "BUSY_TIMEOUT_MS", 50):
+                @contextmanager
+                def pin_after_commit(connection):
+                    with transaction(connection):
+                        yield
+                    reader.execute("BEGIN")
+                    self.assertEqual([], reader.execute(f"SELECT * FROM {pref_store._PURGE_PROGRESS}").fetchall())
+
+                with patch.object(db, "write_transaction", pin_after_commit):
+                    finish(*args)
+                self.assertGreater(wal.stat().st_size, 0)
+                self.assertNotIn(marker.encode(), wal.read_bytes())
+
+        with patch.object(pref_store, "finish_preference_purge", side_effect=hold_reader_after_commit):
+            result = ops.purge_pref(pref_id=target, confirm=True)
+        self.assertEqual(("complete", []), (result["status"], result["pending_steps"]))
 
     def test_online_backup_restore_and_reindex(self):
         self.set_preference("Original preference", "initial")

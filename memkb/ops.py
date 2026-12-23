@@ -1005,6 +1005,9 @@ def doctor(*, dsh_config=None) -> dict:
 _MANIFEST = "manifest.json"
 _DATABASES = (pref_store.DATABASE, kb_draft.DRAFT_DATABASE)
 _RESTORE_WARNING = "Restoring an older snapshot may roll back recent revocations and request receipts."
+_PURGE_BACKUP_WARNING = "Existing backups may still contain this preference and its related data."
+_PURGE_STEPS = ("view", "vacuum", "wal")
+_STALE_VIEW_TEMPORARY = re.compile(r"\.USER\.md\.[0-9]+\.[0-9a-f]{32}\.tmp")
 
 
 def _sync_directory(path):
@@ -1145,7 +1148,7 @@ class _UninitializedDraft(_InvalidSnapshot):
 
 def _check_preference_value_types(connection):
     for table in ("shared_preferences", "preference_statement_history", "preference_candidates",
-                  "idempotency_keys", "view_sync_meta"):
+                  "idempotency_keys", "view_sync_meta", *sorted(pref_store._PURGE_TABLES)):
         checks = []
         for column, kind in connection.execute(
             "SELECT name, lower(type) FROM pragma_table_info(?) WHERE upper(type) IN ('INTEGER', 'TEXT')", (table,)
@@ -1577,6 +1580,75 @@ def restore(*, source, confirm):
         }
     except (OSError, sqlite3.Error) as error:
         raise MemKBError("RESTORE_FAILED", f"Restore failed: {error}") from error
+
+
+def _refresh_purged_view(paths, state_lock):
+    snapshot = pref_store.purge_view_snapshot(paths, state_lock)
+    if pref_store.refresh_view(paths, snapshot, state_lock=state_lock, force=True) is not None:
+        raise MemKBError("VIEW_SYNC_FAILED", "Could not publish the preference view")
+    with _directory_fd(paths.state_root / "views") as directory:
+        # A previous process can exit between writing and replacing USER.md.
+        # The workspace lock makes the application's leftover files safe to remove.
+        for name in os.listdir(directory):
+            if _STALE_VIEW_TEMPORARY.fullmatch(name):
+                os.unlink(name, dir_fd=directory)
+        with _private_reader(directory, pref_store.VIEW_NAME) as view:
+            os.fsync(view.fileno())
+        os.fsync(directory)
+    os.fsync(state_lock)
+
+
+def _maintain_preference_purge(paths, state_lock, progress):
+    digest = progress["target_digest"]
+    pending = list(_PURGE_STEPS[_PURGE_STEPS.index(progress["next_step"]):])
+    if pending[0] != "view":
+        # A preference write between attempts may have committed without publishing.
+        pending.insert(0, "view")
+    operations = {
+        "view": _refresh_purged_view,
+        "vacuum": pref_store.vacuum_after_purge,
+        "wal": lambda paths, lock: pref_store.finish_preference_purge(paths, lock, digest),
+    }
+    while pending:
+        try:
+            operations[pending[0]](paths, state_lock)
+            if len(pending) > 1 and pending[1] != progress["next_step"]:
+                pref_store.purge_step_completed(paths, state_lock, digest, pending[1])
+        except (MemKBError, OSError, sqlite3.Error):
+            break
+        pending.pop(0)
+    return {
+        "status": "maintenance_pending" if pending else "complete",
+        "deleted": True,
+        "affected": {"preferences": 1, **{name: progress[name] for name in ("history", "candidates", "receipts")}},
+        "pending_steps": pending,
+        "backup_warning": _PURGE_BACKUP_WARNING,
+    }
+
+
+def purge_pref(*, pref_id, confirm):
+    """Remove one explicitly confirmed preference through the maintenance CLI."""
+    if confirm is not True:
+        raise MemKBError("CONFIRMATION_REQUIRED", "Specify the target preference ID and rerun with --confirm")
+    pref_store._check_text("pref_id", pref_id)
+    paths = resolve_runtime_paths()
+    try:
+        with db.state_access(paths.state_root) as state_lock:
+            try:
+                progress = pref_store.begin_preference_purge(paths, state_lock, pref_id)
+            except sqlite3.OperationalError as error:
+                if str(error) not in ("database is locked", "database table is locked"):
+                    raise
+                raise MemKBError(
+                    "PURGE_BUSY",
+                    "SQLite is locked. This attempt could not verify purge progress. "
+                    "Any previous committed deletion remains in effect. Retry with the same confirmation after the lock clears.",
+                ) from error
+            if progress is None:
+                return {"status": "not_found", "deleted": False, "backup_warning": _PURGE_BACKUP_WARNING}
+            return _maintain_preference_purge(paths, state_lock, progress)
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, RecursionError) as error:
+        raise MemKBError("PURGE_FAILED", "Could not process the preference purge. Retry with the same confirmation.") from error
 
 
 def vault_snapshot():

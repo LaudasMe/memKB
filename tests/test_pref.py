@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing, contextmanager
 from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
-from memkb import db, pref_store, runtime
+from memkb import db, ops, pref_store, runtime
 
 
 _WRITE_CHILD = """
@@ -856,7 +856,7 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual({
             "shared_preferences", "preference_statement_history", "preference_candidates",
             "idempotency_keys", "view_sync_meta", "idx_active_pref_unique", "idx_pref_hist_norm",
-            "idx_cand_status_scope", "idx_cand_dedupe",
+            "idx_cand_status_scope", "idx_cand_dedupe", "purged_preference_requests", "preference_purge_progress",
         }, schema)
 
     def test_reads_committed_orphan_wal_without_touching_workspace(self):
@@ -987,6 +987,151 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
         self.assertEqual([(3,)], self.rows("SELECT version FROM shared_preferences"))
         self.assertEqual([(3,)], self.rows("SELECT last_commit_seq FROM view_sync_meta"))
         self.assertEqual([(2,)], self.rows("SELECT count(*) FROM preference_statement_history"))
+
+    def test_purge_invalidates_only_affected_success_and_conflict_receipts(self):
+        old_statement = "Synthetic historical shared wording"
+        original = self.upsert("purge-original", old_statement)
+        target = original["pref_id"]
+        current = self.upsert("purge-renamed", "Synthetic new wording", pref_id=target, expected_version=1)
+        old_candidate = self.append("purge-unlinked-history", old_statement)
+        self.decide("purge-reject-history", old_candidate, "REJECT")
+        linked = self.append("purge-linked", "Synthetic separate text", related_pref_id=target)
+        linked_error = {
+            "request_id": "purge-linked-error", "candidate_id": linked["candidate_id"],
+            "expected_version": 999, "decision": "REJECT", "resolved_by_client": "cli",
+        }
+        self.assert_pref_error("VERSION_CONFLICT", pref_store.candidate_adjudicate, **linked_error)
+
+        other = self.upsert("keep-reused-history", old_statement)
+        candidate = self.append("keep-candidate-with-purged-hint", old_statement, related_pref_id=other["pref_id"])
+        self.assertEqual(old_candidate["candidate_id"], candidate["conflict_hints"]["rejected_candidate_id"])
+        other_decision = self.decide("keep-own-candidate-receipt", candidate, user_confirmation_note="Synthetic confirmation")
+        self.assertEqual(other["pref_id"], other_decision["resulting_pref_id"])
+        other_unrelated = self.upsert("keep-unrelated", "Synthetic unrelated shared wording")
+        self.revoke("purge-revoked", current)
+        conflict_payload = self.payload("purge-revoked-conflict", current["statement"])
+        conflict = self.assert_pref_error(
+            "REVOKED_MATCH_REQUIRES_CONFIRMATION", pref_store.pref_upsert_direct, **conflict_payload,
+        )
+        self.assertEqual(target, conflict.details["revoked_matches"][0]["pref_id"])
+
+        result = ops.purge_pref(pref_id=target, confirm=True)
+        self.assertEqual("complete", result["status"])
+        self.assertEqual({"preferences": 1, "history": 1, "candidates": 2, "receipts": 9}, result["affected"])
+        self.assertEqual(
+            [(candidate["candidate_id"], other["pref_id"], other["pref_id"])],
+            self.rows("SELECT candidate_id, related_pref_id, resulting_pref_id FROM preference_candidates"),
+        )
+        self.assertCountEqual([other["pref_id"], other_unrelated["pref_id"]],
+                              [row["pref_id"] for row in pref_store.pref_read()["preferences"]])
+        self.assertEqual(other, self.upsert("keep-reused-history", old_statement))
+        self.assertEqual(other_decision, self.decide(
+            "keep-own-candidate-receipt", candidate, user_confirmation_note="Synthetic confirmation",
+        ))
+
+        receipts = self.compete(self.payload("purge-original", old_statement), conflict_payload)
+        for receipt in receipts:
+            self.assertEqual("REQUEST_PURGED", receipt["code"])
+            self.assertEqual({}, receipt["details"])
+            self.assertNotIn(target, json.dumps(receipt))
+            self.assertNotIn(old_statement, json.dumps(receipt))
+        self.assert_pref_error("REQUEST_PURGED", pref_store.candidate_adjudicate, **linked_error)
+        self.assert_pref_error(
+            "REQUEST_PURGED", self.append, "keep-candidate-with-purged-hint", old_statement,
+            related_pref_id=other["pref_id"],
+        )
+
+    def test_purge_write_lock_or_transaction_failure_leaves_all_records_intact(self):
+        original = self.upsert("atomic-purge-create", "Synthetic before edit")
+        target = original["pref_id"]
+        self.upsert("atomic-purge-edit", "Synthetic after edit", pref_id=target, expected_version=1)
+        self.append("atomic-purge-candidate", related_pref_id=target)
+
+        with closing(sqlite3.connect(self.database, isolation_level=None)) as blocked:
+            blocked.execute("BEGIN IMMEDIATE")
+            before = snapshot_paths(self.fixture.state)
+            with patch.object(db, "BUSY_TIMEOUT_MS", 50):
+                self.assert_pref_error("PURGE_BUSY", ops.purge_pref, pref_id=target, confirm=True)
+            self.assertEqual(before, snapshot_paths(self.fixture.state))
+            blocked.rollback()
+
+        with db.write_connection(self.fixture.state, pref_store.DATABASE) as connection:
+            connection.execute(
+                "CREATE TRIGGER interrupt_purge BEFORE DELETE ON shared_preferences "
+                "BEGIN SELECT RAISE(ABORT, 'injected deletion failure'); END"
+            )
+        before = self.preference_state()
+        receipts = self.rows("SELECT * FROM idempotency_keys ORDER BY request_id")
+        self.assert_pref_error("PURGE_FAILED", ops.purge_pref, pref_id=target, confirm=True)
+        self.assertEqual(before, self.preference_state())
+        self.assertEqual(receipts, self.rows("SELECT * FROM idempotency_keys ORDER BY request_id"))
+        for table in pref_store._PURGE_TABLES:
+            self.assertEqual([], self.rows(f"SELECT * FROM {table}"))
+
+    def test_purge_preserves_unrelated_historical_receipt_with_shared_literals(self):
+        shared = {"source_quote": "Synthetic shared quote", "confirmation_note": "Synthetic shared note"}
+        target = self.upsert("purge-literal", "Synthetic target statement", **shared)
+        other = self.upsert("keep-old-receipt", "Synthetic first unrelated statement", **shared)
+        modified = self.upsert("keep-new-receipt", "Synthetic latest unrelated statement", pref_id=other["pref_id"],
+                               expected_version=1, source_quote="Synthetic new quote", confirmation_note="Synthetic new note")
+        lookup = "SELECT * FROM idempotency_keys WHERE request_id = 'keep-old-receipt'"
+        previous_receipt = self.rows(lookup)
+
+        result = ops.purge_pref(pref_id=target["pref_id"], confirm=True)
+        self.assertEqual("complete", result["status"])
+        self.assertEqual(previous_receipt, self.rows(lookup))
+        self.assertEqual(other, self.upsert("keep-old-receipt", "Synthetic first unrelated statement", **shared))
+        self.assertEqual([(modified["statement"], modified["confirmation_note"])],
+                         self.rows("SELECT statement, confirmation_note FROM shared_preferences"))
+        self.assert_pref_error("REQUEST_PURGED", self.upsert, "purge-literal", "Synthetic target statement", **shared)
+
+    def test_purge_scrubs_revoke_reasons_from_retained_candidates_across_restore_cycles(self):
+        shared = "Synthetic reused wording"
+        original = self.upsert("purge-reason-initial", shared)
+        target = self.upsert("purge-reason-edited", "Synthetic latest wording", pref_id=original["pref_id"], expected_version=1)
+        other = self.upsert("keep-reason-owner", shared)
+        reasons = ("Synthetic target revoke reason 4af9", "Synthetic target revoke reason d810")
+        scrubbed = set()
+        for cycle, reason in enumerate(reasons):
+            candidate = self.append(f"keep-reason-link-{cycle}", shared, related_pref_id=other["pref_id"])
+            scrubbed.add(candidate["candidate_id"])
+            revoked = self.revoke(f"purge-reason-revoked-{cycle}", target, reason=reason)
+            target = self.upsert(f"purge-reason-restored-{cycle}", target["statement"],
+                                 confirm_revoked_pref_id=target["pref_id"], confirm_revoked_version=revoked["version"])
+        self.append("keep-other-owned-candidate", shared, related_pref_id=other["pref_id"])
+        self.revoke("keep-other-owned-reason", other, reason="Synthetic other preference reason")
+        rows_sql = "SELECT * FROM preference_candidates ORDER BY candidate_id"
+        before, = db.read_snapshot(self.fixture.state, pref_store.DATABASE, ((rows_sql, ()),))
+        self.assertCountEqual(reasons, [row["resolution_note"] for row in before if row["candidate_id"] in scrubbed])
+        self.assertEqual(["Synthetic other preference reason"],
+                         [row["resolution_note"] for row in before if row["candidate_id"] not in scrubbed])
+
+        self.assertEqual("complete", ops.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
+        after, = db.read_snapshot(self.fixture.state, pref_store.DATABASE, ((rows_sql, ()),))
+        self.assertEqual([dict(row, resolution_note=None) if row["candidate_id"] in scrubbed else row
+                          for row in before], after)
+        for path in self.fixture.state.glob("preferences.sqlite*"):
+            contents = path.read_bytes()
+            for reason in reasons:
+                self.assertNotIn(reason.encode(), contents, path.name)
+
+    def test_purge_removes_target_wording_from_candidate_linked_to_different_preference(self):
+        marker = "Synthetic private target wording 124b"
+        target = self.upsert("purge-wording-owner", marker)
+        other = self.upsert("keep-different-wording", "Independent preference on a different subject")
+        candidate = self.append("purge-wording-candidate", marker, related_pref_id=other["pref_id"])
+        self.revoke("purge-wording-revocation", target)
+        self.assertEqual([(candidate["candidate_id"], "SUPERSEDED")], self.rows(
+            "SELECT candidate_id, status FROM preference_candidates"
+        ))
+
+        self.assertEqual("complete", ops.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
+        self.assertEqual([], self.rows("SELECT candidate_id FROM preference_candidates"))
+        self.assertEqual(other, self.upsert("keep-different-wording", "Independent preference on a different subject"))
+        self.assert_pref_error("REQUEST_PURGED", self.append, "purge-wording-candidate", marker,
+                               related_pref_id=other["pref_id"])
+        for path in self.fixture.state.glob("preferences.sqlite*"):
+            self.assertNotIn(marker.encode(), path.read_bytes(), path.name)
 
     def test_at_06_empty_normalized_statement_is_a_durable_rejection(self):
         rejection = self.assert_pref_error("INVALID_ARGUMENT", self.upsert, "punctuation", "。！！")
