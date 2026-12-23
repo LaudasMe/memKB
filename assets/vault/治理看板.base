@@ -11,6 +11,7 @@ views:
                 - 'file.inFolder("20-decisions")'
                 - 'file.inFolder("30-playbooks")'
                 - 'file.inFolder("40-concepts")'
+                - 'file.inFolder("50-kits")'
             - 'note.status == "draft"'
     order:
       - file.name
@@ -32,6 +33,7 @@ views:
             - 'file.inFolder("20-decisions")'
             - 'file.inFolder("30-playbooks")'
             - 'file.inFolder("40-concepts")'
+            - 'file.inFolder("50-kits")'
         - 'note.status != "deprecated"'
         - or:
             - 'if(note.id.isType("boolean"), "boolean", note.id).isEmpty()'
@@ -41,6 +43,9 @@ views:
             - 'if(note.tags.isType("boolean"), "boolean", note.tags).isEmpty()'
             - 'if(note.updated_at.isType("boolean"), "boolean", note.updated_at).isEmpty()'
             - 'if(note.summary.isType("boolean"), "boolean", note.summary).isEmpty()'
+            - and:
+                - 'file.inFolder("50-kits")'
+                - 'if(note.template_files.isType("boolean"), "boolean", note.template_files).isEmpty()'
     order:
       - file.name
       - file.folder
@@ -51,6 +56,7 @@ views:
       - note.tags
       - note.updated_at
       - note.summary
+      - note.template_files
   - type: table
     name: 已废弃归档
     filters:
@@ -60,6 +66,7 @@ views:
             - 'file.inFolder("20-decisions")'
             - 'file.inFolder("30-playbooks")'
             - 'file.inFolder("40-concepts")'
+            - 'file.inFolder("50-kits")'
         - 'note.status == "deprecated"'
     order:
       - file.name
@@ -69,3 +76,21 @@ views:
       - note.status
       - note.updated_at
       - note.summary
+  - type: table
+    name: 复用模板
+    filters:
+      and:
+        - 'file.inFolder("50-kits")'
+        - 'note.status != "deprecated"'
+    order:
+      - file.name
+      - note.title
+      - note.status
+      - note.file_format
+      - note.template_version
+      - note.template_files
+      - note.updated_at
+      - note.summary
+    sort:
+      - property: note.updated_at
+        direction: DESC

@@ -19,18 +19,27 @@ from typing import Optional, Tuple
 
 from . import db
 from .kb_parser import (
+    ASSETS_ROOT,
     FORMAL_DIRECTORIES,
+    KIT_ASSETS_DIR,
     KNOWLEDGE_DIRECTORIES,
     Frontmatter,
     Note,
+    _file_extension,
     classify_note,
+    infer_file_format,
     inspect_relationships,
     markdown_sections,
     parse_frontmatter,
+    resolve_kit_format,
+    validate_kit_asset_rel_path,
 )
 from .runtime import (
     MemKBError,
     RuntimePaths,
+    _contains,
+    _real_path,
+    _same_path,
     lock_directory,
     resolve_child_path,
     resolve_runtime_paths,
@@ -541,23 +550,31 @@ def _apply_snapshot(connection, paths, snapshot):
     existing = {
         row["rel_path"]: row for row in connection.execute(
             "SELECT rowid, rel_path, inode, mtime_ns, size, content_sha256, has_duplicate_id, "
-            "anomalies_json, title, tags_search, summary FROM kb_docs"
+            "anomalies_json, title, tags_search, summary, doc_type, effective_status, default_visible "
+            "FROM kb_docs"
         )
     }
     for entry in snapshot.notes:
         note = entry.note
         previous = existing.pop(note.rel_path, None)
         anomalies_json = json.dumps(note.anomalies, ensure_ascii=False)
+        doc_type = note.doc_type or ""
+        default_visible = int(note.default_visible)
         if previous is not None and entry.content_sha256 == previous["content_sha256"]:
             if any(getattr(entry, key) != previous[key] for key in _FINGERPRINT_FIELDS) or (
                 note.has_duplicate_id != previous["has_duplicate_id"]
                 or anomalies_json != previous["anomalies_json"]
+                or doc_type != previous["doc_type"]
+                or note.effective_status != previous["effective_status"]
+                or default_visible != previous["default_visible"]
             ):
                 connection.execute(
                     "UPDATE kb_docs SET inode=?, mtime_ns=?, size=?, updated_at=?, "
-                    "has_duplicate_id=?, anomalies_json=? WHERE rowid=?",
+                    "has_duplicate_id=?, anomalies_json=?, doc_type=?, effective_status=?, "
+                    "default_visible=? WHERE rowid=?",
                     (entry.inode, entry.mtime_ns, entry.size, note.updated_at,
-                     note.has_duplicate_id, anomalies_json, previous["rowid"]),
+                     note.has_duplicate_id, anomalies_json, doc_type, note.effective_status,
+                     default_visible, previous["rowid"]),
                 )
             continue
 
@@ -772,14 +789,273 @@ def _successors(notes):
     return successors
 
 
-def _note_result(note, successors):
+def _is_within_or_same(root: Path, candidate: Path) -> bool:
+    return _same_path(root, candidate) or _contains(root, candidate)
+
+
+def _is_strictly_within(root: Path, candidate: Path) -> bool:
+    return not _same_path(root, candidate) and _contains(root, candidate)
+
+
+_KIT_ENTRY_LIMIT = 30
+_IGNORED_ASSET_ENTRIES = frozenset((".gitkeep", ".DS_Store"))
+
+
+def _resolve_assets_root(vault_root: Path) -> Tuple[Path, Optional[Path], bool]:
+    """Return (assets_real, kits_real_or_none, ok) without exposing escaped targets."""
+    vault_real = _real_path(vault_root)
+    assets_candidate = vault_real / ASSETS_ROOT
+    if os.path.lexists(assets_candidate):
+        try:
+            assets_real = Path(os.path.realpath(assets_candidate))
+        except (OSError, RuntimeError, ValueError):
+            return assets_candidate, None, False
+        if not _is_strictly_within(vault_real, assets_real):
+            return assets_candidate, None, False
+    else:
+        assets_real = assets_candidate
+
+    kits_real = None
+    kits_candidate = assets_real / Path(KIT_ASSETS_DIR).relative_to(ASSETS_ROOT)
+    if os.path.lexists(kits_candidate):
+        try:
+            candidate_real = Path(os.path.realpath(kits_candidate))
+        except (OSError, RuntimeError, ValueError):
+            return assets_real, None, True
+        if _is_strictly_within(assets_real, candidate_real):
+            kits_real = candidate_real
+    return assets_real, kits_real, True
+
+
+def _check_asset_disk_path(
+    vault_real: Path, assets_real: Path, kits_real: Optional[Path], trimmed: str
+) -> Optional[Path]:
+    """Validate an asset path against _assets/ realpath; return resolved Path or None if escaped."""
+    assets_candidate = vault_real / ASSETS_ROOT
+    rel_inside_assets = Path(trimmed).relative_to(ASSETS_ROOT)
+    target = vault_real / trimmed
+    try:
+        if os.path.lexists(target):
+            resolved = Path(os.path.realpath(target))
+            if not _is_strictly_within(assets_real, resolved):
+                return None
+            if kits_real is not None and _same_path(resolved, kits_real):
+                return None
+            return resolved
+
+        # Walk up to nearest existing ancestor to catch symlinked missing parents.
+        ancestor = target.parent
+        missing_parts = [target.name]
+        while not os.path.lexists(ancestor):
+            if _same_path(ancestor, vault_real) or ancestor == ancestor.parent:
+                break
+            missing_parts.append(ancestor.name)
+            ancestor = ancestor.parent
+        if _same_path(ancestor, vault_real) and not os.path.lexists(assets_candidate):
+            return assets_real / rel_inside_assets
+        ancestor_real = Path(os.path.realpath(ancestor))
+        if not _is_within_or_same(assets_real, ancestor_real):
+            return None
+        resolved = ancestor_real.joinpath(*reversed(missing_parts))
+        if not _is_strictly_within(assets_real, resolved):
+            return None
+        if kits_real is not None and _same_path(resolved, kits_real):
+            return None
+        return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def inspect_kit_assets(
+    paths: RuntimePaths, template_files: Tuple[str, ...], *, list_entries: bool = False
+) -> dict:
+    """Validate and inspect kit asset paths strictly within <vault_root>/_assets/."""
+    raw_list = list(template_files)
+    vault_real = _real_path(paths.vault_root)
+    assets_real, kits_real, assets_ok = _resolve_assets_root(vault_real)
+
+    allowed_paths = []
+    resolved_assets = []
+    existing_is_dir = {}
+    blocked_count = 0
+    has_symlink_outside = False
+    has_missing_or_empty = False
+    has_type_mismatch = False
+
+    if not assets_ok:
+        blocked_count = len(raw_list)
+        resolved_assets = [
+            {"blocked": True, "reason": "PATH_BOUNDARY_VIOLATION"} for _ in raw_list
+        ]
+        inferred = infer_file_format(())
+        return {
+            "template_files": [],
+            "blocked_asset_count": blocked_count,
+            "resolved_assets": resolved_assets,
+            "inferred_file_format": inferred,
+            "has_missing_or_empty": False,
+            "has_type_mismatch": False,
+            "has_symlink_outside": False,
+        }
+
+    for raw_path in raw_list:
+        error = validate_kit_asset_rel_path(raw_path)
+        if error is not None:
+            blocked_count += 1
+            resolved_assets.append({"blocked": True, "reason": "PATH_BOUNDARY_VIOLATION"})
+            continue
+        trimmed = raw_path[:-1] if raw_path.endswith("/") else raw_path
+        resolved = _check_asset_disk_path(vault_real, assets_real, kits_real, trimmed)
+        if resolved is None:
+            blocked_count += 1
+            resolved_assets.append({"blocked": True, "reason": "PATH_BOUNDARY_VIOLATION"})
+            continue
+
+        allowed_paths.append(raw_path)
+        exists = False
+        is_dir = False
+        is_reg = False
+        empty_dir = None
+        entries = []
+        entries_truncated = False
+
+        try:
+            info = os.stat(resolved)
+        except OSError:
+            info = None
+
+        if info is not None:
+            exists = True
+            is_dir = stat.S_ISDIR(info.st_mode)
+            is_reg = stat.S_ISREG(info.st_mode)
+            existing_is_dir[raw_path] = is_dir
+            if is_dir:
+                valid_names = []
+                found_valid = False
+                try:
+                    with os.scandir(resolved) as scan:
+                        for child in scan:
+                            if child.name in _IGNORED_ASSET_ENTRIES:
+                                continue
+                            if child.is_symlink():
+                                try:
+                                    child_real = Path(os.path.realpath(child.path))
+                                    child_ok = _is_strictly_within(assets_real, child_real)
+                                except (OSError, RuntimeError, ValueError):
+                                    child_ok = False
+                                if not child_ok:
+                                    has_symlink_outside = True
+                                    continue
+                            found_valid = True
+                            if not list_entries:
+                                break
+                            valid_names.append(child.name)
+                except OSError:
+                    found_valid = False
+                    valid_names = []
+                if list_entries:
+                    valid_names.sort()
+                    empty_dir = len(valid_names) == 0
+                    entries_truncated = len(valid_names) > _KIT_ENTRY_LIMIT
+                    entries = valid_names[:_KIT_ENTRY_LIMIT]
+                else:
+                    empty_dir = not found_valid
+
+        if exists and is_dir:
+            kind_status = "empty_dir" if empty_dir else "dir"
+            item_format = "bundle"
+        elif exists and is_reg:
+            kind_status = "file"
+            item_format = _file_extension(raw_path) or "unknown"
+        elif exists:
+            kind_status = "file"
+            item_format = "unknown"
+        else:
+            if raw_path.endswith("/"):
+                kind_status = "missing"
+                item_format = "bundle"
+            else:
+                ext = _file_extension(raw_path)
+                kind_status = "missing" if ext is not None else "pending_confirmation"
+                item_format = ext or "unknown"
+
+        if (not exists) or (empty_dir is True):
+            has_missing_or_empty = True
+        if exists and not is_dir and (raw_path.endswith("/") or not is_reg):
+            has_type_mismatch = True
+
+        resolved_assets.append({
+            "relative_path": raw_path,
+            "resolved_path": str(resolved),
+            "exists": exists,
+            "is_dir": is_dir,
+            "kind_status": kind_status,
+            "format": item_format,
+            "empty_dir": empty_dir,
+            "entries": entries,
+            "entries_truncated": entries_truncated,
+        })
+
+    inferred = infer_file_format(allowed_paths, existing_is_dir)
+    return {
+        "template_files": allowed_paths,
+        "blocked_asset_count": blocked_count,
+        "resolved_assets": resolved_assets,
+        "inferred_file_format": inferred,
+        "has_missing_or_empty": has_missing_or_empty,
+        "has_type_mismatch": has_type_mismatch,
+        "has_symlink_outside": has_symlink_outside,
+    }
+
+
+def _kit_result_extras(paths: RuntimePaths, note: Note, *, list_entries: bool) -> dict:
+    inspection = inspect_kit_assets(paths, note.template_files, list_entries=list_entries)
+    effective, mismatch = resolve_kit_format(note.declared_file_format, inspection["inferred_file_format"])
+    warnings = []
+    if not note.template_files:
+        if "INVALID_TEMPLATE_FILES" in note.anomalies:
+            warnings.append("INVALID_TEMPLATE_FILES")
+        else:
+            warnings.append("TEMPLATE_FILES_UNSET")
+    if inspection["blocked_asset_count"] > 0:
+        warnings.append("TEMPLATE_ASSET_BOUNDARY_VIOLATION")
+    if inspection["has_symlink_outside"]:
+        warnings.append("SYMLINK_OUTSIDE_ASSETS")
+    if inspection["has_missing_or_empty"]:
+        if note.effective_status == "draft":
+            warnings.append("TEMPLATE_ASSET_NOT_FOUND")
+        elif note.effective_status in ("verified", "unmarked_formal"):
+            warnings.append("TEMPLATE_ASSET_MISSING")
+    if inspection["has_type_mismatch"]:
+        warnings.append("TEMPLATE_ASSET_TYPE_MISMATCH")
+    if mismatch:
+        warnings.append("FILE_FORMAT_MISMATCH")
+    if "INVALID_KIT_METADATA" in note.anomalies:
+        warnings.append("INVALID_KIT_METADATA")
+
+    extras = {
+        "template_files": inspection["template_files"],
+        "blocked_asset_count": inspection["blocked_asset_count"],
+        "warnings": warnings,
+        "file_format": effective,
+        "declared_file_format": note.declared_file_format,
+        "inferred_file_format": inspection["inferred_file_format"],
+        "template_version": note.template_version,
+        "missing_fields": list(note.missing_fields),
+    }
+    if list_entries:
+        extras["resolved_assets"] = inspection["resolved_assets"]
+    return extras
+
+
+def _note_result(note, successors, *, paths: Optional[RuntimePaths] = None, list_entries: bool = False):
     replacement = None
     if note.effective_status == "deprecated" and note.doc_id and not note.has_duplicate_id:
         successor = successors.get(note.doc_id)
         if successor is not None:
             mapped = _map_item(successor)
             replacement = {key: mapped[key] for key in ("target_kind", "target", "title")}
-    return {
+    result = {
         **_map_item(note),
         "updated_at": note.updated_at,
         "tags": list(note.tags),
@@ -787,6 +1063,9 @@ def _note_result(note, successors):
         "sources": list(note.sources),
         "superseded_by": replacement,
     }
+    if paths is not None and note.doc_type == "kit":
+        result.update(_kit_result_extras(paths, note, list_entries=list_entries))
+    return result
 
 
 def kb_search(
@@ -799,7 +1078,7 @@ def kb_search(
     _require_flag("include_drafts", include_drafts)
     _require_flag("include_deprecated", include_deprecated)
     if doc_type is not None and doc_type not in FORMAL_DIRECTORIES.values():
-        raise MemKBError("INVALID_ARGUMENT", "doc_type must be research, decision, playbook or concept")
+        raise MemKBError("INVALID_ARGUMENT", "doc_type must be research, decision, playbook, concept or kit")
     if tags is not None:
         if not isinstance(tags, list):
             raise MemKBError("INVALID_ARGUMENT", "tags must be an array of strings")
@@ -812,14 +1091,15 @@ def kb_search(
     statement, parameters = _search_sql(terms, doc_type, include_drafts, include_deprecated)
     result = []
     required_tags = set(tags or ())
-    with _synchronized_index(paths) as (snapshot, connection):
+    resolved_paths = _index_paths(paths)
+    with _synchronized_index(resolved_paths) as (snapshot, connection):
         by_path = {entry.note.rel_path: entry.note for entry in snapshot.notes}
         successors = _successors(by_path.values())
         connection.create_function("updated_at_order", 1, _updated_at_order, deterministic=True)
         for row in connection.execute(statement, parameters):
             note = by_path[row["rel_path"]]
             if required_tags.issubset(note.tags):
-                result.append(_note_result(note, successors))
+                result.append(_note_result(note, successors, paths=resolved_paths, list_entries=False))
                 if len(result) == limit:
                     break
     return {"results": result}
@@ -908,11 +1188,22 @@ def kb_read(
         Path(current.rel_path).suffix.lower() != ".md"
         or not _in_visibility(current, allow_draft, allow_deprecated)
     ):
+        details = {
+            "effective_status": current.effective_status,
+            "status_label": current.status_label,
+            "superseded_by": result["superseded_by"],
+        }
+        if current.anomalies:
+            details["anomalies"] = list(current.anomalies)
+        if current.invalid_fields:
+            details["invalid_fields"] = list(current.invalid_fields)
         raise MemKBError(
             "INVALID_ARGUMENT", f"Note is unavailable with the requested visibility: {current.status_label}",
-            effective_status=current.effective_status, status_label=current.status_label,
-            superseded_by=result["superseded_by"],
+            **details,
         )
+
+    if current.doc_type == "kit":
+        result.update(_kit_result_extras(paths, current, list_entries=True))
 
     if section is None:
         return {**result, "body_md": current.body_text}

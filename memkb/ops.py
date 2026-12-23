@@ -20,7 +20,14 @@ from typing import Optional
 from uuid import uuid4
 
 from . import db, kb_draft, kb_store, pref_store
-from .kb_parser import parse_frontmatter
+from .kb_parser import (
+    ASSETS_ROOT,
+    FORMAL_DIRECTORIES,
+    KIT_ASSETS_DIR,
+    KNOWLEDGE_DIRECTORIES,
+    TEMPLATES_DIR,
+    parse_frontmatter,
+)
 from .runtime import (
     RESTORE_MARKER,
     TEMPLATE_VERSION,
@@ -44,17 +51,19 @@ _VAULT_ASSETS_ROOT = _REPO / "assets/vault"
 _SKILL_SOURCE = _REPO / "assets/skill/memory-kb/SKILL.md"
 _COMMAND_SOURCE = _REPO / "bin/memkb"
 _VAULT_IGNORE = ".DS_Store\n.obsidian/workspace.json\n.obsidian/workspace-mobile.json\n"
-_KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
-_TEMPLATE_DIRECTORY = "_templates"
+_VAULT_DIRS = (*KNOWLEDGE_DIRECTORIES, TEMPLATES_DIR, ASSETS_ROOT, KIT_ASSETS_DIR)
 _VAULT_ASSETS = (
     "INDEX.md",
     "治理看板.base",
-    f"{_TEMPLATE_DIRECTORY}/research.md",
-    f"{_TEMPLATE_DIRECTORY}/decision.md",
-    f"{_TEMPLATE_DIRECTORY}/playbook.md",
-    f"{_TEMPLATE_DIRECTORY}/concept.md",
+    f"{TEMPLATES_DIR}/research.md",
+    f"{TEMPLATES_DIR}/decision.md",
+    f"{TEMPLATES_DIR}/playbook.md",
+    f"{TEMPLATES_DIR}/concept.md",
+    f"{TEMPLATES_DIR}/kit.md",
 )
-_VAULT_MARKERS = tuple(f"{directory}/.gitkeep" for directory in _KNOWLEDGE_DIRECTORIES)
+_VAULT_MARKERS = tuple(
+    f"{directory}/.gitkeep" for directory in (*KNOWLEDGE_DIRECTORIES, KIT_ASSETS_DIR)
+)
 
 
 def _read_git_marker(vault: Path, path: Path) -> bytes:
@@ -101,7 +110,7 @@ def _preflight(paths: RuntimePaths) -> None:
             raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Workspace overlaps host configuration: {config}")
     vault = paths.vault_root
     check_directory(vault)
-    for directory in (*_KNOWLEDGE_DIRECTORIES, _TEMPLATE_DIRECTORY):
+    for directory in _VAULT_DIRS:
         _check_vault_directory(vault / directory)
     for name in (".gitignore", *_VAULT_MARKERS, *_VAULT_ASSETS):
         _vault_file_exists(vault, name)
@@ -125,7 +134,7 @@ def _vault_file_exists(vault: Path, name: str) -> bool:
 
 
 def _init_vault_files(vault: Path) -> None:
-    for directory in (*_KNOWLEDGE_DIRECTORIES, _TEMPLATE_DIRECTORY):
+    for directory in _VAULT_DIRS:
         path = vault / directory
         path.mkdir(exist_ok=True)
         _check_vault_directory(path)
@@ -385,7 +394,7 @@ def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
     steps = [_link_step(entry), _copy_step(skill, _SKILL_SOURCE.read_bytes(), "bundled memory-kb Skill")]
     directories = (
         paths.state_root, paths.vault_root,
-        *(paths.vault_root / name for name in (*_KNOWLEDGE_DIRECTORIES, _TEMPLATE_DIRECTORY)),
+        *(paths.vault_root / name for name in _VAULT_DIRS),
     )
     for directory in directories:
         steps.append(InstallStep("skip" if directory.exists() else "create", directory, "workspace directory"))
@@ -883,6 +892,64 @@ def _check_preferences(paths: RuntimePaths, state_lock) -> dict:
     }
 
 
+def _extract_view_filters(view_text: str) -> str:
+    match = re.search(r"(?m)^    filters:\s*\n(.*?)(?=^    (?:order|sort|groupBy|limit|columnSize|summaries|name):|\Z)", view_text, re.S)
+    return match[1] if match else ""
+
+
+def _check_base_views(text: str) -> Optional[str]:
+    blocks = re.split(r"(?m)^\s+- type: table\s*$", text)[1:]
+    views = {}
+    for block in blocks:
+        match = re.search(r"(?m)^\s+name:\s*(.+?)\s*$", block)
+        if match:
+            views[match[1].strip("'\"")] = _extract_view_filters(block)
+    expected_names = ("待审草稿", "缺元数据待整理", "已废弃归档", "复用模板")
+    if len(blocks) != 4 or set(views) != set(expected_names):
+        return "expected four views: 待审草稿, 缺元数据待整理, 已废弃归档, 复用模板"
+    formal_dirs = tuple(FORMAL_DIRECTORIES.keys())
+
+    def has_all_formal(filters_text: str) -> bool:
+        return all(
+            re.search(rf"""file\.inFolder\(\s*["']{re.escape(directory)}["']\s*\)""", filters_text)
+            for directory in formal_dirs
+        )
+
+    if (
+        not has_all_formal(views["待审草稿"])
+        or not re.search(r"""file\.inFolder\(\s*["']00-inbox["']\s*\)""", views["待审草稿"])
+        or not re.search(r"""note\.status\s*==\s*["']draft["']""", views["待审草稿"])
+    ):
+        return "legacy 待审草稿 filters"
+    missing_filters = views["缺元数据待整理"]
+    formal_group = re.split(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters, maxsplit=1)[0]
+    after_status = missing_filters[len(formal_group):] if formal_group != missing_filters else ""
+    kit_missing_group = re.search(
+        r"""(?s)-\s*and:\s*.*?file\.inFolder\(\s*["']50-kits["']\s*\).*?if\(\s*note\.template_files\.isType\("boolean"\)\s*,\s*"boolean"\s*,\s*note\.template_files\s*\)\.isEmpty\(\)""",
+        after_status,
+    )
+    if (
+        not has_all_formal(formal_group)
+        or "00-inbox" in missing_filters
+        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters)
+        or kit_missing_group is None
+    ):
+        return "legacy 缺元数据待整理 filters"
+    if (
+        not has_all_formal(views["已废弃归档"])
+        or "00-inbox" in views["已废弃归档"]
+        or not re.search(r"""note\.status\s*==\s*["']deprecated["']""", views["已废弃归档"])
+    ):
+        return "legacy 已废弃归档 filters"
+    if (
+        not re.search(r"""file\.inFolder\(\s*["']50-kits["']\s*\)""", views["复用模板"])
+        or "00-inbox" in views["复用模板"]
+        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", views["复用模板"])
+    ):
+        return "legacy 复用模板 filters"
+    return None
+
+
 def _check_vault(paths: RuntimePaths) -> dict:
     diagnostics = kb_store.diagnose_vault(paths)
     missing = []
@@ -900,19 +967,9 @@ def _check_vault(paths: RuntimePaths) -> dict:
             if re.search(r"\bkb\s+promote\b", text):
                 old[name] = "legacy kb promote instructions"
         elif name.endswith(".base"):
-            views = re.split(r"(?m)^\s+- type: table\s*$", text)[1:]
-            if len(views) != 3 or not all(
-                all(re.search(rf"""file\.inFolder\(\s*["']{directory}["']\s*\)""", view)
-                    for directory in _KNOWLEDGE_DIRECTORIES[1:])
-                for view in views
-            ):
-                old[name] = "expected three views scoped to the knowledge directories"
-            elif (
-                'file.inFolder("00-inbox")' not in views[0]
-                or any("00-inbox" in view for view in views[1:])
-                or not all(f"note.status {operator}" in view for operator, view in zip(("==", "!=", "=="), views))
-            ):
-                old[name] = "legacy draft, metadata or archive filters"
+            problem = _check_base_views(text)
+            if problem is not None:
+                old[name] = problem
         else:
             template = parse_frontmatter(text)
             if template.parse_error or template.fields.get("id") != "":
@@ -927,6 +984,375 @@ def _check_vault(paths: RuntimePaths) -> dict:
         "git": git,
         "history": "Commit Vault history yourself or explicitly run memkb vault-snapshot.",
     }
+
+
+def _check_vault_templates(paths: RuntimePaths) -> dict:
+    items = []
+    has_error = False
+    for doc_type in FORMAL_DIRECTORIES.values():
+        rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"
+        try:
+            rel_path, expected = kb_draft.load_template_sections(paths, doc_type)
+            items.append({
+                "doc_type": doc_type,
+                "template_rel_path": rel_path,
+                "status": "ready",
+                "expected_sections": list(expected),
+            })
+        except MemKBError as error:
+            has_error = True
+            items.append({
+                "doc_type": doc_type,
+                "template_rel_path": rel_path,
+                "status": "error",
+                "code": error.code,
+                "message": str(error),
+                **error.details,
+            })
+    return {
+        "status": "attention" if has_error else "ready",
+        "templates": items,
+    }
+
+
+def _check_kit_assets(paths: RuntimePaths) -> dict:
+    broken_formal_kits = []
+    invalid_kit_metadata = []
+    pending_draft_kits = []
+    unreadable_notes = []
+    orphan_scan_incomplete = False
+    normal_refs = set()
+    historical_refs = set()
+    normal_ref_inodes = set()
+    normal_dir_inodes = set()
+    normal_parent_inodes = set()
+    historical_ref_inodes = set()
+    historical_dir_inodes = set()
+    historical_parent_inodes = set()
+
+    vault_root = paths.vault_root
+    assets_real, kits_real, assets_ok = kb_store._resolve_assets_root(vault_root)
+
+    def _on_walk_error(error: OSError, *, fallback: str) -> None:
+        nonlocal orphan_scan_incomplete
+        orphan_scan_incomplete = True
+        failed = getattr(error, "filename", None) or ""
+        try:
+            rel_failed = Path(failed).relative_to(vault_root).as_posix() if failed else fallback
+        except ValueError:
+            rel_failed = fallback
+        unreadable_notes.append({
+            "rel_path": rel_failed,
+            "code": "VAULT_UNAVAILABLE",
+            "message": str(error),
+        })
+
+    def _record_ref_inodes(asset: dict, *, is_historical: bool) -> None:
+        if asset.get("blocked") or not asset.get("exists"):
+            return
+        resolved = Path(asset["resolved_path"])
+        try:
+            info = os.stat(resolved)
+        except OSError:
+            return
+        identity = (info.st_dev, info.st_ino)
+        if is_historical:
+            historical_ref_inodes.add(identity)
+            if asset.get("is_dir"):
+                historical_dir_inodes.add(identity)
+        else:
+            normal_ref_inodes.add(identity)
+            if asset.get("is_dir"):
+                normal_dir_inodes.add(identity)
+        parent = resolved.parent
+        while parent != parent.parent:
+            try:
+                pinfo = os.stat(parent)
+            except OSError:
+                break
+            pid = (pinfo.st_dev, pinfo.st_ino)
+            if is_historical:
+                historical_parent_inodes.add(pid)
+            else:
+                normal_parent_inodes.add(pid)
+            if kits_real is not None and _same_location(parent, kits_real):
+                break
+            if _same_location(parent, assets_real):
+                break
+            parent = parent.parent
+
+    for top_dir in KNOWLEDGE_DIRECTORIES:
+        top_path = vault_root / top_dir
+        if not os.path.lexists(top_path):
+            continue
+        if top_path.is_symlink():
+            orphan_scan_incomplete = True
+            unreadable_notes.append({
+                "rel_path": top_dir,
+                "code": "PATH_BOUNDARY_VIOLATION",
+                "message": "Knowledge directory is a symbolic link",
+            })
+            continue
+        if not top_path.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(
+            top_path, followlinks=False, onerror=lambda err, fb=top_dir: _on_walk_error(err, fallback=fb),
+        ):
+            dirnames.sort()
+            filenames.sort()
+            for dirname in list(dirnames):
+                child_dir = Path(dirpath) / dirname
+                if child_dir.is_symlink():
+                    orphan_scan_incomplete = True
+                    unreadable_notes.append({
+                        "rel_path": child_dir.relative_to(vault_root).as_posix(),
+                        "code": "PATH_BOUNDARY_VIOLATION",
+                        "message": "Skipped symbolic link directory",
+                    })
+                    dirnames.remove(dirname)
+            for filename in filenames:
+                if not filename.lower().endswith(".md"):
+                    continue
+                rel_path = (Path(dirpath) / filename).relative_to(vault_root).as_posix()
+                try:
+                    entry = kb_store.read_note(paths, rel_path)
+                except (MemKBError, OSError, UnicodeError) as error:
+                    orphan_scan_incomplete = True
+                    unreadable_notes.append({
+                        "rel_path": rel_path,
+                        "code": getattr(error, "code", "VAULT_UNAVAILABLE"),
+                        "message": str(error),
+                    })
+                    continue
+                note = entry.note
+                if not entry.is_utf8 or note.parse_error:
+                    orphan_scan_incomplete = True
+                    unreadable_notes.append({
+                        "rel_path": rel_path,
+                        "code": "YAML_PARSE_ERROR" if note.parse_error else "VAULT_UNAVAILABLE",
+                        "message": note.parse_error or "Note is not valid UTF-8",
+                    })
+                    continue
+
+                is_kit = note.doc_type == "kit" or note.raw_type == "kit" or note.rel_path.startswith("50-kits/")
+                if not is_kit:
+                    continue
+
+                if "INVALID_TEMPLATE_FILES" in note.anomalies or "INVALID_KIT_METADATA" in note.anomalies:
+                    invalid_kit_metadata.append({
+                        "rel_path": note.rel_path,
+                        "effective_status": note.effective_status,
+                        "anomalies": list(note.anomalies),
+                        "invalid_fields": list(note.invalid_fields),
+                    })
+                    if "INVALID_TEMPLATE_FILES" in note.anomalies:
+                        orphan_scan_incomplete = True
+
+                inspection = kb_store.inspect_kit_assets(paths, note.template_files, list_entries=False)
+                is_historical = note.effective_status == "deprecated"
+                for allowed in inspection["template_files"]:
+                    normalized = allowed.rstrip("/")
+                    if is_historical:
+                        historical_refs.add(normalized)
+                    else:
+                        normal_refs.add(normalized)
+                for asset in inspection["resolved_assets"]:
+                    _record_ref_inodes(asset, is_historical=is_historical)
+
+                missing_assets = [
+                    asset["relative_path"]
+                    for asset in inspection["resolved_assets"]
+                    if not asset.get("blocked") and (not asset["exists"] or asset["empty_dir"] is True)
+                ]
+                if note.effective_status in ("verified", "unmarked_formal"):
+                    reasons = []
+                    if not note.template_files and "INVALID_TEMPLATE_FILES" not in note.anomalies:
+                        reasons.append("missing_template_files")
+                    if inspection["blocked_asset_count"] > 0:
+                        reasons.append("boundary_violation")
+                    if inspection["has_symlink_outside"]:
+                        reasons.append("symlink_outside_assets")
+                    if inspection["has_type_mismatch"]:
+                        reasons.append("type_mismatch")
+                    for asset in inspection["resolved_assets"]:
+                        if asset.get("blocked"):
+                            continue
+                        if not asset["exists"] and "asset_missing" not in reasons:
+                            reasons.append("asset_missing")
+                        elif asset["empty_dir"] is True and "empty_dir" not in reasons:
+                            reasons.append("empty_dir")
+                    if reasons:
+                        broken_formal_kits.append({
+                            "rel_path": note.rel_path,
+                            "effective_status": note.effective_status,
+                            "reasons": reasons,
+                            "blocked_asset_count": inspection["blocked_asset_count"],
+                            "missing_assets": missing_assets,
+                        })
+                elif note.effective_status == "draft":
+                    if (
+                        not note.template_files
+                        or inspection["has_missing_or_empty"]
+                        or inspection["has_type_mismatch"]
+                        or inspection["blocked_asset_count"] > 0
+                    ):
+                        pending_draft_kits.append({
+                            "rel_path": note.rel_path,
+                            "effective_status": "draft",
+                            "severity": "info",
+                            "blocked_asset_count": inspection["blocked_asset_count"],
+                            "missing_assets": missing_assets,
+                        })
+
+    historical_only_assets = []
+    orphan_assets = []
+    all_refs = normal_refs | historical_refs
+
+    def _under_any(rel_item: str, refs: set) -> bool:
+        return any(rel_item.startswith(f"{ref}/") for ref in refs)
+
+    def _is_parent_of_any(rel_item: str, refs: set) -> bool:
+        return any(ref.startswith(f"{rel_item}/") for ref in refs)
+
+    def _lstat_id(path: Path) -> Optional[tuple]:
+        try:
+            info = path.lstat()
+            return (info.st_dev, info.st_ino)
+        except OSError:
+            return None
+
+    kits_candidate = vault_root / KIT_ASSETS_DIR
+    mixed_historical_dirs = set()
+    if not assets_ok:
+        orphan_scan_incomplete = True
+    elif os.path.lexists(kits_candidate):
+        if kits_real is None:
+            orphan_scan_incomplete = True
+        elif kits_candidate.is_symlink():
+            orphan_scan_incomplete = True
+        elif kits_real.is_dir():
+            for dirpath, dirnames, filenames in os.walk(
+                kits_real, followlinks=False, onerror=lambda err: _on_walk_error(err, fallback=KIT_ASSETS_DIR),
+            ):
+                dirnames.sort()
+                filenames.sort()
+                dirpath_obj = Path(dirpath)
+                rel_dir_base = dirpath_obj.relative_to(kits_real)
+                in_mixed_historical = dirpath_obj in mixed_historical_dirs
+                for dirname in list(dirnames):
+                    full_dir = dirpath_obj / dirname
+                    rel_item = f"{KIT_ASSETS_DIR}/{(rel_dir_base / dirname).as_posix()}"
+                    item_id = _lstat_id(full_dir)
+                    has_normal_child = (
+                        _is_parent_of_any(rel_item, normal_refs)
+                        or (item_id is not None and item_id in normal_parent_inodes)
+                    )
+                    is_hist_dir = (
+                        rel_item in historical_refs
+                        or (item_id is not None and item_id in historical_dir_inodes)
+                    )
+                    if full_dir.is_symlink():
+                        if (
+                            rel_item in normal_refs
+                            or _under_any(rel_item, normal_refs)
+                            or has_normal_child
+                        ):
+                            pass
+                        elif rel_item in historical_refs:
+                            historical_only_assets.append(rel_item)
+                        elif (
+                            _under_any(rel_item, historical_refs)
+                            or in_mixed_historical
+                            or _is_parent_of_any(rel_item, historical_refs)
+                            or (item_id is not None and item_id in historical_parent_inodes)
+                        ):
+                            pass
+                        else:
+                            orphan_assets.append(rel_item)
+                        dirnames.remove(dirname)
+                        continue
+                    if (
+                        rel_item in normal_refs
+                        or _under_any(rel_item, normal_refs)
+                        or (item_id is not None and item_id in normal_dir_inodes)
+                    ):
+                        dirnames.remove(dirname)
+                        continue
+                    if has_normal_child:
+                        if is_hist_dir or in_mixed_historical:
+                            mixed_historical_dirs.add(full_dir)
+                        continue
+                    if is_hist_dir:
+                        historical_only_assets.append(rel_item)
+                        dirnames.remove(dirname)
+                        continue
+                    if _under_any(rel_item, historical_refs) or in_mixed_historical:
+                        dirnames.remove(dirname)
+                        continue
+                    if (
+                        _is_parent_of_any(rel_item, all_refs)
+                        or (item_id is not None and item_id in historical_parent_inodes)
+                    ):
+                        continue
+                    try:
+                        non_ignored = [
+                            name for name in os.listdir(full_dir)
+                            if name not in kb_store._IGNORED_ASSET_ENTRIES
+                        ]
+                    except OSError:
+                        orphan_scan_incomplete = True
+                        dirnames.remove(dirname)
+                        continue
+                    if not non_ignored:
+                        orphan_assets.append(rel_item)
+                        dirnames.remove(dirname)
+                for filename in filenames:
+                    if filename in kb_store._IGNORED_ASSET_ENTRIES:
+                        continue
+                    full_file = dirpath_obj / filename
+                    rel_item = f"{KIT_ASSETS_DIR}/{(rel_dir_base / filename).as_posix()}"
+                    item_id = _lstat_id(full_file)
+                    if (
+                        rel_item in normal_refs
+                        or _under_any(rel_item, normal_refs)
+                        or (item_id is not None and item_id in normal_ref_inodes)
+                    ):
+                        continue
+                    if (
+                        rel_item in historical_refs
+                        or (item_id is not None and item_id in historical_ref_inodes)
+                    ):
+                        historical_only_assets.append(rel_item)
+                        continue
+                    if _under_any(rel_item, historical_refs) or in_mixed_historical:
+                        continue
+                    orphan_assets.append(rel_item)
+
+    historical_only_assets.sort()
+    orphan_assets.sort()
+    has_attention = bool(
+        broken_formal_kits
+        or invalid_kit_metadata
+        or orphan_assets
+        or unreadable_notes
+        or orphan_scan_incomplete
+    )
+    result = {
+        "status": "attention" if has_attention else "ready",
+        "broken_formal_kits": broken_formal_kits,
+        "invalid_kit_metadata": invalid_kit_metadata,
+        "pending_draft_kits": pending_draft_kits,
+        "historical_only_assets": historical_only_assets,
+        "orphan_assets": orphan_assets,
+        "orphan_scan_incomplete": orphan_scan_incomplete,
+        "unreadable_notes": unreadable_notes,
+    }
+    if orphan_scan_incomplete:
+        result["warning"] = (
+            "Orphan asset scan is incomplete because one or more notes could not be parsed; "
+            "verify manually before removing any asset."
+        )
+    return result
 
 
 def _check_entry(entry: Path) -> dict:
@@ -991,6 +1417,8 @@ def doctor(*, dsh_config=None) -> dict:
             } if paths.config else None,
         }
         report["vault"] = _checked(_check_vault, paths)
+        report["vault_templates"] = _checked(_check_vault_templates, paths)
+        report["kit_assets"] = _checked(_check_kit_assets, paths)
         report["databases"] = _checked(_check_workspace_databases, paths)
     else:
         report["workspace"] = paths

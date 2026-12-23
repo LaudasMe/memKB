@@ -22,7 +22,8 @@ TOOLS = {
 }
 DRAFT = {
     "request_id": "draft-1", "title": "Synthetic test note", "doc_type": "concept",
-    "summary": "Synthetic summary", "body_md": "## Trial\nSynthetic example",
+    "summary": "Synthetic summary",
+    "body_md": "## 定义\nSynthetic definition.\n\n## 使用场景\nSynthetic scenario.\n\n## 示例\nSynthetic example.\n",
     "tags": ["sample", "test"], "source_note": "Synthetic test fixture",
 }
 DIRECT = {
@@ -288,7 +289,7 @@ class MCPAcceptance(unittest.TestCase):
         self.init_workspace()
         arg_max = os.sysconf("SC_ARG_MAX")
         paragraph = "Synthetic large Markdown content.\n\n"
-        body = paragraph * (arg_max // len(paragraph) + 1)
+        body = DRAFT["body_md"] + "\n" + paragraph * (arg_max // len(paragraph) + 1)
         self.assertGreater(len(body.encode("utf-8")), arg_max)
         arguments = {**DRAFT, "body_md": body}
         argument_file = self.workspace.root / "draft-arguments.json"
@@ -359,7 +360,7 @@ class MCPAcceptance(unittest.TestCase):
         revoke_args = dict(request_id="revoke-1", pref_id=direct["pref_id"], expected_version=direct["version"],
                            source_client="cli", reason="Synthetic revocation")
         draft = self.cli("kb", "write-draft", **DRAFT)
-        read_args = {"target": draft["note_id"], "allow_draft": True, "section": "Trial"}
+        read_args = {"target": draft["note_id"], "allow_draft": True, "section": "示例"}
         search_args = {"query": "Synthetic", "include_drafts": True, "tags": ["sample", "test"]}
         candidate_list_args = {"limit": 1}
         expected = {

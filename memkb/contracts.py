@@ -51,8 +51,12 @@ def _strings(description, **constraints):
 
 _SCOPE = _string("Preference scope. V1 supports GLOBAL.", default="GLOBAL")
 _CLIENTS = ("codex", "agy", "dsh", "cli")
-_DOC_TYPES = ("research", "decision", "playbook", "concept")
+_DOC_TYPES = ("research", "decision", "playbook", "concept", "kit")
 _REQUEST_ID = _string("Unique identifier for this write. Reuse only for an identical retry.")
+_DRAFT_REQUEST_ID = _string(
+    "Unique identifier for this draft write. Reuse for an identical retry, or reuse after a new "
+    "request failed validation without being saved."
+)
 _PREF_ID = _string("Stable preference ID.")
 _CANDIDATE_ID = _string("Stable candidate ID.")
 _EXPECTED_VERSION = _integer("Current version of the record being changed.")
@@ -137,15 +141,37 @@ TOOLS = {
             "allow_deprecated": _flag("Allow reading a deprecated note."),
         }, ("target",)),
         Tool("kb_write_draft", "write-draft", "Save a new Markdown draft for manual review.", {
-            "request_id": _REQUEST_ID,
+            "request_id": _DRAFT_REQUEST_ID,
             "title": _string("Draft title."),
             "doc_type": _string("Intended note type.", enum=_DOC_TYPES),
             "summary": _string("Short summary of the note."),
-            "body_md": _string("Draft body in Markdown."),
+            "body_md": _string(
+                "Draft body in Markdown aligned with the Vault template's required H2 sections "
+                "(H1 optional; extra H2 allowed; each required section must have substantive content). "
+                "Default H2 skeletons: "
+                "research=[调研问题, 发现与证据, 结论]; "
+                "decision=[背景, 决策与理由, 影响]; "
+                "playbook=[适用条件, 操作步骤, 结果验证]; "
+                "concept=[定义, 使用场景, 示例]; "
+                "kit=[适用场景, 使用方法, 结构与占位符说明]."
+            ),
             "tags": _strings("One or more tags.", minItems=1),
             "sources": _strings("Sources used to write this draft."),
             "source_note": _string("Explanation of missing external sources. Required if sources is empty."),
             "supersedes": _string("Stable ID of the note this draft would replace."),
+            "template_files": _strings(
+                "Vault-relative asset paths under _assets/ (files or subdirectories, trailing / "
+                "preserves directory intent). Required and nonempty for doc_type='kit'; forbidden otherwise.",
+                minItems=1,
+            ),
+            "file_format": _string(
+                "Optional user-declared format for doc_type='kit' (e.g. md, docx, xlsx, pptx, "
+                "drawio, multi, bundle). Forbidden for other doc_types."
+            ),
+            "template_version": _string(
+                "Optional user-maintained business version for doc_type='kit' (leave unset if unknown). "
+                "Forbidden for other doc_types."
+            ),
         }, ("request_id", "title", "doc_type", "summary", "body_md", "tags")),
     )
 }

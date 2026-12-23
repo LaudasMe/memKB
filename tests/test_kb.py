@@ -289,7 +289,7 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(scan["10-research/broken.md"].note.missing_fields, ())
         self.assertIn("invalid UTF-8", scan["40-concepts/unencoded.md"].note.parse_error)
 
-        self.assertEqual(set(default_map["types"]), {"research", "decision", "playbook", "concept"})
+        self.assertEqual(set(default_map["types"]), {"research", "decision", "playbook", "concept", "kit"})
         self.assertNotIn("untyped_drafts", default_map)
         research = default_map["types"]["research"]
         self.assertEqual(research["verified_count"], 1)
@@ -866,7 +866,12 @@ os._exit(0)
     def draft_args(self, request_id="draft-one", **changes):
         return {
             "request_id": request_id, "title": "并发草稿标题", "doc_type": "research",
-            "summary": "Summary of the research", "body_md": "Only the complete draft appears.\n",
+            "summary": "Summary of the research",
+            "body_md": (
+                "## 调研问题\nVerify draft behavior.\n\n"
+                "## 发现与证据\nOnly the complete draft appears.\n\n"
+                "## 结论\nConfirmed.\n"
+            ),
             "tags": ["SQLite", "记忆"], "source_note": "Based on a local experiment", **changes,
         }
 

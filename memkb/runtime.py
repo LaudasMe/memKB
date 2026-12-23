@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from . import SCHEMA_VERSION
 
 PathLike = Union[str, Path]
-TEMPLATE_VERSION = "1.0.0"
+TEMPLATE_VERSION = "1.1.0"
 RESTORE_MARKER = ".restore-in-progress.json"
 
 

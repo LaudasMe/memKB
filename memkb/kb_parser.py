@@ -8,11 +8,15 @@ from pathlib import PurePosixPath
 from typing import Dict, Iterable, Optional, Tuple, Union
 
 INBOX = "00-inbox"
+ASSETS_ROOT = "_assets"
+KIT_ASSETS_DIR = "_assets/kits"
+TEMPLATES_DIR = "_templates"
 FORMAL_DIRECTORIES = {
     "10-research": "research",
     "20-decisions": "decision",
     "30-playbooks": "playbook",
     "40-concepts": "concept",
+    "50-kits": "kit",
 }
 KNOWLEDGE_DIRECTORIES = (INBOX, *FORMAL_DIRECTORIES)
 VISIBLE_STATUSES = ("verified", "unmarked_formal")
@@ -282,6 +286,9 @@ class Note:
     anomalies: Tuple[str, ...]
     parse_error: Optional[str] = None
     has_duplicate_id: bool = False
+    template_files: Tuple[str, ...] = ()
+    declared_file_format: str = ""
+    template_version: str = ""
 
     @property
     def labels(self) -> Tuple[str, ...]:
@@ -293,7 +300,7 @@ def _string(value: Value) -> str:
 
 
 def _string_list(value: Value) -> Tuple[str, ...]:
-    if isinstance(value, tuple) and all(isinstance(item, str) and item.strip() for item in value):
+    if isinstance(value, tuple) and all(isinstance(item, str) and item.strip() and "\0" not in item for item in value):
         return value
     return ()
 
@@ -334,6 +341,9 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
     anomalies = []
     invalid_fields = []
     missing_fields = ()
+    template_files = ()
+    declared_file_format = ""
+    template_version = ""
     if directory not in KNOWLEDGE_DIRECTORIES:
         status = "ignored"
     elif parsed.parse_error:
@@ -370,6 +380,32 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
         if doc_type and directory != INBOX and not _missing(raw_type) and raw_type != doc_type:
             anomalies.append("TYPE_DIR_MISMATCH")
 
+        if doc_type == "kit" or raw_type == "kit":
+            raw_files = fields.get("template_files")
+            if _missing(raw_files, list_field=True):
+                missing_fields = (*missing_fields, "template_files")
+            else:
+                parsed_files = _string_list(raw_files)
+                if not parsed_files:
+                    invalid_fields.append("template_files")
+                    anomalies.append("INVALID_TEMPLATE_FILES")
+                    if directory != INBOX:
+                        status = "invalid"
+                else:
+                    template_files = parsed_files
+            for key in ("file_format", "template_version"):
+                raw_value = fields.get(key)
+                if _missing(raw_value):
+                    continue
+                if not _string(raw_value) or "\0" in raw_value:
+                    invalid_fields.append(key)
+                    if "INVALID_KIT_METADATA" not in anomalies:
+                        anomalies.append("INVALID_KIT_METADATA")
+                elif key == "file_format":
+                    declared_file_format = raw_value.strip()
+                else:
+                    template_version = raw_value.strip()
+
     updated_at = _string(fields.get("updated_at"))
     if updated_at and not _valid_date(updated_at):
         if status != "ignored":
@@ -400,6 +436,9 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
         invalid_fields=tuple(invalid_fields),
         anomalies=tuple(anomalies),
         parse_error=parsed.parse_error,
+        template_files=template_files,
+        declared_file_format=declared_file_format,
+        template_version=template_version,
     )
 
 
@@ -459,23 +498,57 @@ def inspect_relationships(notes: Iterable[Note]) -> Tuple[Note, ...]:
 
 
 _ATX_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_ATX_SUBHEADING = re.compile(r" {0,3}#{3,6}(?:[ \t]+.*|$)")
 _SETEXT_UNDERLINE = re.compile(r" {0,3}(=+|-+)[ \t]*")
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _MARKDOWN_LIST_MARKER = re.compile(r" {0,3}(?:[-+*]|\d+[.)])(?:[ \t]+|$)")
+_HORIZONTAL_RULE = re.compile(r" {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})")
+_PLACEHOLDER_ONLY = re.compile(r"(?:\{\{[^{}]*\}\}[ \t]*)+")
+_FORMAT_EXT = re.compile(r"[A-Za-z0-9]+")
 
 
-def markdown_sections(body: str, title: str) -> Tuple[list, list]:
-    """Return heading names and matching source sections, preserving line endings."""
+def _strip_html_comments(line: str, in_comment: bool) -> Tuple[str, bool]:
+    """Strip HTML comments on one line, preserving open/close transitions across lines."""
+    was_in_comment = in_comment
+    if in_comment:
+        if "-->" not in line:
+            return "", True
+        _, _, line = line.partition("-->")
+        in_comment = False
+    if "<!--" in line and (was_in_comment or not line.startswith(("    ", "\t"))):
+        visible, _, rest = line.partition("<!--")
+        while "-->" in rest:
+            _, _, tail = rest.partition("-->")
+            prefix, opener, rest = tail.partition("<!--")
+            visible += prefix
+            if not opener:
+                break
+        else:
+            in_comment = True
+        return visible, in_comment
+    return line, False
+
+
+def _scan_markdown_headings_with_state(body: str) -> Tuple[list, list]:
+    """Scan headings and return (headings, starts_in_comment) in O(n) time."""
     lines = body.splitlines(keepends=True)
-    headings = []
+    offsets = [0]
+    for raw in lines:
+        offsets.append(offsets[-1] + len(raw))
+
+    raw_headings = []
+    comment_states = []
     fence = None
     in_comment = False
     paragraph_start = None
     for index, raw in enumerate(lines):
         line = raw.rstrip("\r\n")
         if in_comment:
-            in_comment = "-->" not in line
-            continue
+            if "-->" not in line:
+                continue
+            line, in_comment = _strip_html_comments(line, True)
+            if not line.strip():
+                continue
         marker = _FENCE.fullmatch(line)
         if fence is not None:
             if (
@@ -488,26 +561,19 @@ def markdown_sections(body: str, title: str) -> Tuple[list, list]:
             fence = marker[1]
             paragraph_start = None
             continue
-        if "<!--" in line and not line.startswith(("    ", "\t")):
-            visible, _, rest = line.partition("<!--")
-            while "-->" in rest:
-                _, _, tail = rest.partition("-->")
-                prefix, opener, rest = tail.partition("<!--")
-                visible += prefix
-                if not opener:
-                    break
-            else:
-                in_comment = True
-            line = visible
+        line, in_comment = _strip_html_comments(line, False)
+        heading_in_comment = in_comment
         heading = _ATX_HEADING.fullmatch(line)
         underline = _SETEXT_UNDERLINE.fullmatch(line)
         if heading:
             text = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", heading[2] or "").strip()
-            headings.append((index, len(heading[1]), text))
+            raw_headings.append((len(heading[1]), text, index, index + 1))
+            comment_states.append(heading_in_comment)
             paragraph_start = None
         elif underline and paragraph_start is not None:
             text = " ".join(piece.strip() for piece in lines[paragraph_start:index])
-            headings.append((paragraph_start, 1 if underline[1][0] == "=" else 2, text))
+            raw_headings.append((1 if underline[1][0] == "=" else 2, text, paragraph_start, index + 1))
+            comment_states.append(False)
             paragraph_start = None
         elif not line.strip() or line.startswith(("    ", "\t")) or (
             line.lstrip().startswith((">", "<")) or _MARKDOWN_LIST_MARKER.match(line)
@@ -516,12 +582,201 @@ def markdown_sections(body: str, title: str) -> Tuple[list, list]:
         elif paragraph_start is None:
             paragraph_start = index
 
-    sections = []
-    for position, (start, level, heading) in enumerate(headings):
-        if heading == title:
-            end = next(
-                (offset for offset, next_level, _ in headings[position + 1:] if next_level <= level),
-                len(lines),
-            )
-            sections.append("".join(lines[start:end]))
-    return [heading for _, _, heading in headings], sections
+    stack = []
+    end_lines = [len(lines)] * len(raw_headings)
+    for position in range(len(raw_headings) - 1, -1, -1):
+        level, _, heading_line, _ = raw_headings[position]
+        while stack and stack[-1][0] > level:
+            stack.pop()
+        if stack:
+            end_lines[position] = stack[-1][1]
+        stack.append((level, heading_line))
+
+    result = [
+        (level, text, offsets[heading_line], offsets[content_line], offsets[end_line])
+        for (level, text, heading_line, content_line), end_line in zip(raw_headings, end_lines)
+    ]
+    return result, comment_states
+
+
+def _scan_markdown_headings(body: str) -> list:
+    """Scan headings and return (level, title, heading_start, content_start, section_end)."""
+    headings, _ = _scan_markdown_headings_with_state(body)
+    return headings
+
+
+def markdown_sections(body: str, title: str) -> Tuple[list, list]:
+    """Return heading names and matching source sections, preserving line endings."""
+    headings = _scan_markdown_headings(body)
+    sections = [
+        body[heading_start:section_end]
+        for _, heading, heading_start, _, section_end in headings
+        if heading == title
+    ]
+    return [heading for _, heading, _, _, _ in headings], sections
+
+
+def extract_template_h2_sections(template_body: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Extract required H2 headings and any duplicate names from a template body."""
+    expected = []
+    seen = set()
+    duplicates = []
+    for level, title, _, _, _ in _scan_markdown_headings(template_body):
+        if level != 2:
+            continue
+        cleaned = title.strip()
+        if not cleaned or _PLACEHOLDER_ONLY.fullmatch(cleaned):
+            continue
+        if cleaned in seen:
+            if cleaned not in duplicates:
+                duplicates.append(cleaned)
+        else:
+            seen.add(cleaned)
+            expected.append(cleaned)
+    return tuple(expected), tuple(duplicates)
+
+
+def _has_substantive_content(section_body: str, *, starts_in_comment: bool = False) -> bool:
+    fence = None
+    in_comment = starts_in_comment
+    for raw in section_body.splitlines():
+        line = raw.rstrip("\r\n")
+        if in_comment:
+            if "-->" not in line:
+                continue
+            line, in_comment = _strip_html_comments(line, True)
+            if not line.strip():
+                continue
+        if fence is not None:
+            marker = _FENCE.fullmatch(line)
+            if (
+                marker and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence) and not marker[2].strip()
+            ):
+                fence = None
+                continue
+            if line.strip():
+                return True
+            continue
+        marker = _FENCE.fullmatch(line)
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+            continue
+        line, in_comment = _strip_html_comments(line, False)
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _PLACEHOLDER_ONLY.fullmatch(stripped):
+            continue
+        if _ATX_SUBHEADING.fullmatch(line):
+            continue
+        if _HORIZONTAL_RULE.fullmatch(line):
+            continue
+        inner = line
+        while True:
+            leading = inner.lstrip(" \t")
+            if leading.startswith(">"):
+                inner = leading[1:]
+                continue
+            bullet = _MARKDOWN_LIST_MARKER.match(leading)
+            if bullet:
+                inner = leading[bullet.end():]
+                if inner.startswith(("[ ]", "[x]", "[X]")) and (len(inner) == 3 or inner[3].isspace()):
+                    inner = inner[3:]
+                continue
+            break
+        candidate = inner.strip()
+        if (
+            not candidate
+            or _PLACEHOLDER_ONLY.fullmatch(candidate)
+            or _ATX_SUBHEADING.fullmatch(candidate)
+            or _HORIZONTAL_RULE.fullmatch(candidate)
+        ):
+            continue
+        return True
+    return False
+
+
+def validate_body_against_template(body_md: str, expected_sections: Iterable[str]) -> dict:
+    """Validate required H2 completeness, uniqueness and non-empty substantive content."""
+    expected = tuple(expected_sections)
+    headings, comment_states = _scan_markdown_headings_with_state(body_md)
+    matches = defaultdict(list)
+    for (level, title, _, content_start, section_end), starts_in_comment in zip(headings, comment_states):
+        if level == 2:
+            matches[title.strip()].append((body_md[content_start:section_end], starts_in_comment))
+
+    missing = []
+    empty = []
+    duplicate = []
+    for name in expected:
+        found = matches.get(name, [])
+        if not found:
+            missing.append(name)
+            continue
+        if len(found) > 1:
+            duplicate.append(name)
+        if any(not _has_substantive_content(content, starts_in_comment=state) for content, state in found):
+            empty.append(name)
+    return {
+        "ok": not (missing or empty or duplicate),
+        "missing_sections": missing,
+        "empty_sections": empty,
+        "duplicate_sections": duplicate,
+        "expected_sections": list(expected),
+    }
+
+
+def validate_kit_asset_rel_path(raw: object) -> Optional[Tuple[str, str]]:
+    """Return (error_code, message) if a kit asset relative path is invalid, else None."""
+    if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+        return ("INVALID_ARGUMENT", "template_files entries must be nonempty strings without NUL")
+    if raw != raw.strip():
+        return ("INVALID_ARGUMENT", "template_files entries must not have leading or trailing whitespace")
+    if raw.startswith("/") or "\\" in raw or "//" in raw:
+        return ("PATH_BOUNDARY_VIOLATION", "template_files path must be a relative path inside _assets/")
+    trimmed = raw[:-1] if raw.endswith("/") else raw
+    parts = trimmed.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return ("PATH_BOUNDARY_VIOLATION", "template_files path must stay within _assets/")
+    if parts[0] != ASSETS_ROOT or trimmed in (ASSETS_ROOT, KIT_ASSETS_DIR):
+        return (
+            "PATH_BOUNDARY_VIOLATION",
+            "template_files path must point to a file or subdirectory inside _assets/",
+        )
+    return None
+
+
+def _file_extension(raw_path: str) -> Optional[str]:
+    name = raw_path.rstrip("/").rsplit("/", 1)[-1]
+    if not name or name.startswith(".") or "." not in name:
+        return None
+    ext = name.rsplit(".", 1)[1]
+    return ext.lower() if _FORMAT_EXT.fullmatch(ext) else None
+
+
+def infer_file_format(raw_paths: Iterable[str], existing_is_dir: Optional[Dict[str, bool]] = None) -> str:
+    """Infer kit file_format using the frozen SPEC priority order."""
+    paths = list(raw_paths)
+    dir_flags = existing_is_dir or {}
+    if any(dir_flags.get(path) is True for path in paths):
+        return "bundle"
+    if any(path.endswith("/") for path in paths):
+        return "bundle"
+    extensions = set()
+    for path in paths:
+        ext = _file_extension(path)
+        if ext:
+            extensions.add(ext)
+    if len(extensions) >= 2:
+        return "multi"
+    if len(extensions) == 1:
+        return next(iter(extensions))
+    return "unknown"
+
+
+def resolve_kit_format(declared: str, inferred: str) -> Tuple[str, bool]:
+    """Return (effective_file_format, has_mismatch)."""
+    effective = declared or inferred
+    mismatch = bool(declared and inferred != "unknown" and declared.lower() != inferred.lower())
+    return effective, mismatch

@@ -27,10 +27,15 @@ from memkb import cli as memkb_cli
 from memkb import db, kb_draft, kb_store, ops, pref_store, runtime
 
 
-KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts")
-NOTE_TYPES = ("research", "decision", "playbook", "concept")
+KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits")
+NOTE_TYPES = ("research", "decision", "playbook", "concept", "kit")
 REQUIRED_PROPERTIES = ("id", "title", "type", "status", "tags", "updated_at", "summary")
+KIT_PROPERTIES = ("template_files", "file_format", "template_version")
 VAULT_ASSETS = ("INDEX.md", "治理看板.base", *(f"_templates/{kind}.md" for kind in NOTE_TYPES))
+
+
+def _v10_asset(name):
+    return (REPO / "tests/fixtures" / f"v1.0.0-{name}").read_bytes()
 
 
 class VaultAssetTests(unittest.TestCase):
@@ -40,20 +45,22 @@ class VaultAssetTests(unittest.TestCase):
                 template = (REPO / f"assets/vault/_templates/{kind}.md").read_text(encoding="utf-8")
                 first_line, metadata, body = template.split("---\n", 2)
                 properties = dict(line.split(": ", 1) for line in metadata.splitlines())
+                expected_props = set(REQUIRED_PROPERTIES) | (set(KIT_PROPERTIES) if kind == "kit" else set())
                 self.assertEqual("", first_line)
-                self.assertEqual(set(REQUIRED_PROPERTIES), set(properties))
+                self.assertEqual(expected_props, set(properties))
                 self.assertEqual('""', properties["id"])
                 self.assertEqual("draft", properties["status"])
                 self.assertEqual(kind, properties["type"])
                 self.assertIn("# {{title}}", body)
 
-    def test_base_declares_markdown_only_and_the_three_view_contracts(self):
+    def test_base_declares_markdown_only_and_the_four_view_contracts(self):
         base = (REPO / "assets/vault/治理看板.base").read_text(encoding="utf-8")
-        header, drafts, missing, archived = base.split("  - type: table\n")
+        header, drafts, missing, archived, kits = base.split("  - type: table\n")
         self.assertIn("""filters: 'file.ext == "md"'""", header)
         self.assertIn("name: 待审草稿", drafts)
         self.assertIn("name: 缺元数据待整理", missing)
         self.assertIn("name: 已废弃归档", archived)
+        self.assertIn("name: 复用模板", kits)
         for view in (drafts, missing, archived):
             for directory in KNOWLEDGE_DIRECTORIES[1:]:
                 self.assertIn(f'file.inFolder("{directory}")', view)
@@ -68,8 +75,14 @@ class VaultAssetTests(unittest.TestCase):
                 f'if(note.{field}.isType("boolean"), "boolean", note.{field}).isEmpty()', missing
             )
             self.assertIn(f"      - note.{field}\n", missing)
+        self.assertIn('if(note.template_files.isType("boolean"), "boolean", note.template_files).isEmpty()', missing)
+        self.assertIn("      - note.template_files\n", missing)
         self.assertNotIn("00-inbox", archived)
         self.assertIn('note.status == "deprecated"', archived)
+        self.assertIn('file.inFolder("50-kits")', kits)
+        self.assertIn('note.status != "deprecated"', kits)
+        self.assertNotIn("00-inbox", kits)
+        self.assertIn("sort:\n      - property: note.updated_at\n        direction: DESC", kits)
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -124,12 +137,15 @@ class WorkspaceTests(unittest.TestCase):
     def assert_vault_skeleton(self):
         vault = self.fixture.vault
         self.assertEqual(
-            {".git", ".gitignore", "_templates", "INDEX.md", "治理看板.base", *KNOWLEDGE_DIRECTORIES},
+            {".git", ".gitignore", "_assets", "_templates", "INDEX.md", "治理看板.base", *KNOWLEDGE_DIRECTORIES},
             {child.name for child in vault.iterdir()},
         )
         for directory in KNOWLEDGE_DIRECTORIES:
             self.assertEqual([".gitkeep"], [path.name for path in (vault / directory).iterdir()])
             self.assertEqual(b"", (vault / directory / ".gitkeep").read_bytes())
+        self.assertEqual(["kits"], [path.name for path in (vault / "_assets").iterdir()])
+        self.assertEqual([".gitkeep"], [path.name for path in (vault / "_assets/kits").iterdir()])
+        self.assertEqual(b"", (vault / "_assets/kits/.gitkeep").read_bytes())
         self.assertEqual({f"{kind}.md" for kind in NOTE_TYPES},
                          {path.name for path in (vault / "_templates").iterdir()})
         for name in VAULT_ASSETS:
@@ -361,7 +377,7 @@ class WorkspaceTests(unittest.TestCase):
             set(config),
         )
         self.assertEqual(1, config["schema_version"])
-        self.assertEqual("1.0.0", config["template_version"])
+        self.assertEqual("1.1.0", config["template_version"])
         self.assertEqual(str(fixture.vault), config["vault_path"])
         self.assertTrue(config["vault_id"].startswith("vault-"))
         self.assertEqual(4, UUID(config["vault_id"][6:]).version)
@@ -906,7 +922,8 @@ class InstallationTests(unittest.TestCase):
         release = ws.root / "updated assets"
         shutil.copytree(REPO / "assets/vault", release)
         index = ws.vault / "INDEX.md"
-        old_bytes = index.read_bytes()
+        old_bytes = _v10_asset("INDEX.md")
+        index.write_bytes(old_bytes)
         next_index = old_bytes + b"\nCurrent release update.\n"
         (release / "INDEX.md").write_bytes(next_index)
         custom_file = ws.vault / "_templates/research.md"
@@ -916,7 +933,7 @@ class InstallationTests(unittest.TestCase):
         body.write_text("# User content\n", encoding="utf-8")
         original_body = snapshot_paths(body)
 
-        with patch("memkb.ops._VAULT_ASSETS_ROOT", release), patch("memkb.ops.TEMPLATE_VERSION", "1.1.0"):
+        with patch("memkb.ops._VAULT_ASSETS_ROOT", release), patch("memkb.ops.TEMPLATE_VERSION", "1.2.0"):
             before = snapshot_paths(ws.root)
             preview = ops.install_workspace(dry_run=True, upgrade_templates=True).steps
             self.assertEqual(before, snapshot_paths(ws.root))
@@ -927,13 +944,13 @@ class InstallationTests(unittest.TestCase):
             backups = list((ws.state / "backups/template-assets").iterdir())
             self.assertEqual(1, len(backups))
             self.assertEqual(old_bytes, backups[0].read_bytes())
-            references = list(custom_file.parent.glob("research.memkb-1.1.0-*.md"))
+            references = list(custom_file.parent.glob("research.memkb-1.2.0-*.md"))
             self.assertEqual(1, len(references))
             self.assertEqual((release / "_templates/research.md").read_bytes(), references[0].read_bytes())
             config = json.loads((ws.state / "config.json").read_text())
             self.assertEqual(baseline["vault_id"], config["vault_id"])
             self.assertEqual(baseline["vault_path"], config["vault_path"])
-            self.assertEqual("1.1.0", config["template_version"])
+            self.assertEqual("1.2.0", config["template_version"])
             before_repeat = snapshot_paths(ws.root)
             ops.install_workspace(upgrade_templates=True)
             self.assertEqual(before_repeat, snapshot_paths(ws.root))
@@ -1049,7 +1066,8 @@ class InstallationTests(unittest.TestCase):
         ws = self.fixture
         self.assertEqual(0, self.install().returncode)
         index = ws.vault / "INDEX.md"
-        original = index.read_bytes()
+        original = _v10_asset("INDEX.md")
+        index.write_bytes(original)
         release = ws.root / "new templates"
         shutil.copytree(REPO / "assets/vault", release)
         updated = original + b"\nRevised by a later release.\n"
@@ -1084,7 +1102,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(original, config.read_bytes())
             raise OSError("interrupted publication")
 
-        with patch("memkb.ops.TEMPLATE_VERSION", "1.1.0"):
+        with patch("memkb.ops.TEMPLATE_VERSION", "1.2.0"):
             with patch("memkb.runtime.os.replace", side_effect=interrupt_replace):
                 with self.assertRaises(runtime.MemKBError):
                     ops.install_workspace(upgrade_templates=True)
@@ -1093,13 +1111,14 @@ class InstallationTests(unittest.TestCase):
 
         binding = json.loads(config.read_bytes())
         self.assertEqual(json.loads(original)["vault_id"], binding["vault_id"])
-        self.assertEqual("1.1.0", binding["template_version"])
+        self.assertEqual("1.2.0", binding["template_version"])
 
     def test_upgrade_preserves_both_files_when_a_target_reappears(self):
         ws = self.fixture
         self.assertEqual(0, self.install().returncode)
         index = ws.vault / "INDEX.md"
-        original = index.read_bytes()
+        original = _v10_asset("INDEX.md")
+        index.write_bytes(original)
         release = ws.root / "new templates"
         shutil.copytree(REPO / "assets/vault", release)
         (release / index.name).write_bytes(original + b"\nRevised by a later release.\n")
@@ -1213,7 +1232,8 @@ class RecoveryTests(unittest.TestCase):
         self.manifest = self.ws.root / "export/manifest.json"
         self.draft_args = (
             "kb", "write-draft", "--request-id", "first-draft", "--title", "Synthetic index fixture",
-            "--doc-type", "concept", "--summary", "Restore and reindex", "--body-md", "Synthetic evidence",
+            "--doc-type", "concept", "--summary", "Restore and reindex",
+            "--body-md", "## 定义\nSynthetic definition\n\n## 使用场景\nSynthetic usage\n\n## 示例\nSynthetic evidence\n",
             "--tags", "synthetic", "--source-note", "Generated fixture",
         )
 
