@@ -541,18 +541,18 @@ class MCPAcceptance(unittest.TestCase):
         interrupt = """
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
-from memkb import ops
-replace = ops._replace_live_database
+from memkb import ops_recovery
+replace = ops_recovery._replace_live_database
 def stop():
     os.kill(os.getpid(), signal.SIGKILL)
 def stop_after_first(*args):
     replace(*args)
     stop()
 if sys.argv[3] == "first-db":
-    ops._replace_live_database = stop_after_first
+    ops_recovery._replace_live_database = stop_after_first
 else:
-    ops._publish_restored_view = lambda *args: stop()
-ops.restore(source=sys.argv[2], confirm=True)
+    ops_recovery._publish_restored_view = lambda *args: stop()
+ops_recovery.restore(source=sys.argv[2], confirm=True)
 """
         with subprocess.Popen(
             [self.entry, "mcp"], cwd=self.workspace.working_directory, env=self.workspace.env,

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
 from memkb import cli as memkb_cli
-from memkb import db, ops, pref_store, runtime
+from memkb import db, ops_recovery, pref_store, runtime
 
 
 class RecoveryTests(unittest.TestCase):
@@ -198,7 +198,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                                                      source_quote=latest, source_client="cli")
             self.assertIn("view_sync_warning", written)
             self.assertNotIn(latest, self.view.read_text())
-            view_pending = ops.purge_pref(pref_id=target, confirm=True)
+            view_pending = ops_recovery.purge_pref(pref_id=target, confirm=True)
         self.assertEqual(["view", "vacuum", "wal"], view_pending["pending_steps"])
 
         finish = pref_store.finish_preference_purge
@@ -212,10 +212,10 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 finish(paths, lock, digest)
 
             with patch.object(pref_store, "finish_preference_purge", side_effect=hold_sqlite_reader):
-                wal_pending = ops.purge_pref(pref_id=target, confirm=True)
+                wal_pending = ops_recovery.purge_pref(pref_id=target, confirm=True)
             before_busy_retry = snapshot_paths(self.ws.state)
             with self.assertRaisesRegex(runtime.MemKBError, "previous committed deletion remains") as blocked:
-                ops.purge_pref(pref_id=target, confirm=True)
+                ops_recovery.purge_pref(pref_id=target, confirm=True)
             self.assertEqual("PURGE_BUSY", blocked.exception.code)
             self.assertEqual(before_busy_retry, snapshot_paths(self.ws.state))
         self.assertEqual(["wal"], wal_pending["pending_steps"])
@@ -292,7 +292,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
                 self.assertNotIn(marker.encode(), wal.read_bytes())
 
         with patch.object(pref_store, "finish_preference_purge", side_effect=hold_reader_after_commit):
-            result = ops.purge_pref(pref_id=target, confirm=True)
+            result = ops_recovery.purge_pref(pref_id=target, confirm=True)
         self.assertEqual(("complete", []), (result["status"], result["pending_steps"]))
 
     def test_online_backup_restore_and_reindex(self):
@@ -422,7 +422,7 @@ raise SystemExit(cli.main(sys.argv[2:]))
         self.view.write_text(self.view.read_text().replace("sequence: 2", "sequence: 30"))
         with patch("memkb.pref_store.atomic_replace_text", side_effect=OSError("injected view failure")):
             with self.assertRaisesRegex(runtime.MemKBError, "injected view failure"):
-                ops.restore(source=self.manifest, confirm=True)
+                ops_recovery.restore(source=self.manifest, confirm=True)
         interrupted = json.loads(marker.read_text())
         self.assertEqual(31, interrupted["sequence"])
         self.assertIn("RESTORE_IN_PROGRESS", self.result("pref", "read").stderr)
@@ -472,13 +472,13 @@ pref_store.pref_upsert_direct(request_id="in-flight", statement="Committed durin
         exporter = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from memkb import ops
-lock = ops.lock_directory
+from memkb import ops_recovery
+lock = ops_recovery.lock_directory
 def wait_for_state(*args, **kwargs):
     print("WAITING_FOR_STATE", flush=True)
     return lock(*args, **kwargs)
-ops.lock_directory = wait_for_state
-ops.backup(out=sys.argv[2])
+ops_recovery.lock_directory = wait_for_state
+ops_recovery.backup(out=sys.argv[2])
 print("BACKUP_DONE", flush=True)
 """
         with ExitStack() as stack:
@@ -575,7 +575,7 @@ print("BACKUP_DONE", flush=True)
         live = snapshot_paths(self.preference, self.view)
         with patch("memkb.db.online_backup", side_effect=sqlite3.OperationalError("database is locked")):
             with self.assertRaisesRegex(runtime.MemKBError, "database is locked"):
-                ops.restore(source=self.manifest, confirm=True)
+                ops_recovery.restore(source=self.manifest, confirm=True)
         self.assertFalse((self.ws.state / runtime.RESTORE_MARKER).exists())
         self.assertEqual(live, snapshot_paths(self.preference, self.view))
 
@@ -583,7 +583,7 @@ print("BACKUP_DONE", flush=True)
         self.set_preference("Before the restore", "before")
         self.output("backup", "--out", self.manifest.parent)
         self.set_preference("Later preference", "later")
-        write_status = ops.pref_store._record_view_status
+        write_status = pref_store._record_view_status
 
         def interrupt(connection, sequence, warning=None):
             if warning is None:
@@ -592,7 +592,7 @@ print("BACKUP_DONE", flush=True)
 
         with patch("memkb.pref_store._record_view_status", side_effect=interrupt):
             with self.assertRaisesRegex(runtime.MemKBError, "injected failure after view publication"):
-                ops.restore(source=self.manifest, confirm=True)
+                ops_recovery.restore(source=self.manifest, confirm=True)
         marker_path = self.ws.state / runtime.RESTORE_MARKER
         self.assertEqual(1, marker_path.stat().st_nlink)
         marker = json.loads(marker_path.read_text())
@@ -608,14 +608,14 @@ print("BACKUP_DONE", flush=True)
         child = """
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
-from memkb import ops
-rename = ops.os.rename
+from memkb import ops_recovery
+rename = ops_recovery.os.rename
 def interrupt(source, target, **options):
     if source.startswith(".memkb-backup-"):
         os.kill(os.getpid(), signal.SIGKILL)
     return rename(source, target, **options)
-ops.os.rename = interrupt
-ops.backup(out=sys.argv[2])
+ops_recovery.os.rename = interrupt
+ops_recovery.backup(out=sys.argv[2])
 """
         killed = self.ws.run([sys.executable, "-I", "-B", "-c", child, str(REPO), str(self.manifest.parent)])
         self.assertEqual(-9, killed.returncode)
@@ -654,7 +654,7 @@ ops.backup(out=sys.argv[2])
         moved = self.ws.root / "moved parent"
         parent.mkdir()
         destination = parent / "package"
-        transfer = ops._transfer
+        transfer = ops_recovery._transfer
 
         def move_parent(*args, **kwargs):
             if parent.exists() and not moved.exists():
@@ -663,9 +663,9 @@ ops.backup(out=sys.argv[2])
                 (parent / "keep").write_text("replacement parent")
             return transfer(*args, **kwargs)
 
-        with patch("memkb.ops._transfer", side_effect=move_parent):
+        with patch("memkb.ops_recovery._transfer", side_effect=move_parent):
             with self.assertRaisesRegex(runtime.MemKBError, "Directory changed"):
-                ops.backup(out=destination)
+                ops_recovery.backup(out=destination)
         self.assertEqual(["keep"], [node.name for node in parent.iterdir()])
         self.assertFalse((moved / "package").exists())
 
@@ -752,16 +752,16 @@ raise SystemExit(cli.main(["restore", "--from", sys.argv[2], "--confirm"]))
         self.output(*self.draft_args)
         self.output("backup", "--out", self.manifest.parent)
         self.set_preference("Later preference", "later")
-        real_replace = ops._replace_live_database
+        real_replace = ops_recovery._replace_live_database
 
         def replace_one(root, stage, name):
             if name == self.drafts.name:
                 raise OSError("injected exception replacing the second database")
             return real_replace(root, stage, name)
 
-        with patch("memkb.ops._replace_live_database", side_effect=replace_one):
+        with patch("memkb.ops_recovery._replace_live_database", side_effect=replace_one):
             with self.assertRaisesRegex(runtime.MemKBError, "injected exception replacing the second database"):
-                ops.restore(source=self.manifest, confirm=True)
+                ops_recovery.restore(source=self.manifest, confirm=True)
         marker = json.loads((self.ws.state / runtime.RESTORE_MARKER).read_text())
         self.assertIn("RESTORE_IN_PROGRESS", self.result("pref", "read").stderr)
         result = self.output("restore", "--from", self.manifest, "--confirm")

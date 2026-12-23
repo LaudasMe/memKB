@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing, contextmanager
 from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
-from memkb import db, ops, pref_store, runtime
+from memkb import db, ops_recovery, pref_store, runtime
 
 
 _WRITE_CHILD = """
@@ -20,11 +20,12 @@ import json
 import sys
 sys.path.insert(0, sys.argv[1])
 from memkb import pref_store
+from memkb.runtime import MemKBError
 print("ready", flush=True)
 sys.stdin.readline()
 try:
     print(json.dumps(getattr(pref_store, sys.argv[2])(**json.loads(sys.argv[3]))))
-except pref_store.MemKBError as error:
+except MemKBError as error:
     print(json.dumps({"code": error.code, "message": str(error), "details": error.details}))
 """
 
@@ -1015,7 +1016,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
         )
         self.assertEqual(target, conflict.details["revoked_matches"][0]["pref_id"])
 
-        result = ops.purge_pref(pref_id=target, confirm=True)
+        result = ops_recovery.purge_pref(pref_id=target, confirm=True)
         self.assertEqual("complete", result["status"])
         self.assertEqual({"preferences": 1, "history": 1, "candidates": 2, "receipts": 9}, result["affected"])
         self.assertEqual(
@@ -1051,7 +1052,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
             blocked.execute("BEGIN IMMEDIATE")
             before = snapshot_paths(self.fixture.state)
             with patch.object(db, "BUSY_TIMEOUT_MS", 50):
-                self.assert_pref_error("PURGE_BUSY", ops.purge_pref, pref_id=target, confirm=True)
+                self.assert_pref_error("PURGE_BUSY", ops_recovery.purge_pref, pref_id=target, confirm=True)
             self.assertEqual(before, snapshot_paths(self.fixture.state))
             blocked.rollback()
 
@@ -1062,7 +1063,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
             )
         before = self.preference_state()
         receipts = self.rows("SELECT * FROM idempotency_keys ORDER BY request_id")
-        self.assert_pref_error("PURGE_FAILED", ops.purge_pref, pref_id=target, confirm=True)
+        self.assert_pref_error("PURGE_FAILED", ops_recovery.purge_pref, pref_id=target, confirm=True)
         self.assertEqual(before, self.preference_state())
         self.assertEqual(receipts, self.rows("SELECT * FROM idempotency_keys ORDER BY request_id"))
         for table in pref_store._PURGE_TABLES:
@@ -1077,7 +1078,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
         lookup = "SELECT * FROM idempotency_keys WHERE request_id = 'keep-old-receipt'"
         previous_receipt = self.rows(lookup)
 
-        result = ops.purge_pref(pref_id=target["pref_id"], confirm=True)
+        result = ops_recovery.purge_pref(pref_id=target["pref_id"], confirm=True)
         self.assertEqual("complete", result["status"])
         self.assertEqual(previous_receipt, self.rows(lookup))
         self.assertEqual(other, self.upsert("keep-old-receipt", "Synthetic first unrelated statement", **shared))
@@ -1106,7 +1107,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
         self.assertEqual(["Synthetic other preference reason"],
                          [row["resolution_note"] for row in before if row["candidate_id"] not in scrubbed])
 
-        self.assertEqual("complete", ops.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
+        self.assertEqual("complete", ops_recovery.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
         after, = db.read_snapshot(self.fixture.state, pref_store.DATABASE, ((rows_sql, ()),))
         self.assertEqual([dict(row, resolution_note=None) if row["candidate_id"] in scrubbed else row
                           for row in before], after)
@@ -1125,7 +1126,7 @@ pref_store.pref_upsert_direct(**json.loads(sys.argv[2]))
             "SELECT candidate_id, status FROM preference_candidates"
         ))
 
-        self.assertEqual("complete", ops.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
+        self.assertEqual("complete", ops_recovery.purge_pref(pref_id=target["pref_id"], confirm=True)["status"])
         self.assertEqual([], self.rows("SELECT candidate_id FROM preference_candidates"))
         self.assertEqual(other, self.upsert("keep-different-wording", "Independent preference on a different subject"))
         self.assert_pref_error("REQUEST_PURGED", self.append, "purge-wording-candidate", marker,

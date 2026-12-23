@@ -28,7 +28,7 @@ EXPECTED_TOOLS = (
 ALLOWED_DEPENDENCIES = {
     "__init__": set(),
     "__main__": {"cli"},
-    "cli": {"contracts", "kb_store", "mcp_server", "ops", "runtime"},
+    "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_recovery", "runtime"},
     "contracts": {"runtime", "pref_store", "kb_store", "kb_draft"},
     "db": {"runtime"},
     "kb_draft": {"db", "kb_parser", "kb_resources", "kb_store", "runtime"},
@@ -37,6 +37,7 @@ ALLOWED_DEPENDENCIES = {
     "kb_store": {"db", "kb_parser", "kb_resources", "runtime"},
     "mcp_server": {"contracts", "pref_store", "runtime"},
     "ops": {"db", "kb_draft", "kb_parser", "kb_resources", "kb_store", "pref_store", "runtime"},
+    "ops_recovery": {"db", "kb_draft", "ops", "pref_store", "runtime"},
     "pref_store": {"db", "runtime"},
     "runtime": set(),
 }

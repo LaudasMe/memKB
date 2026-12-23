@@ -6,7 +6,7 @@ import sys
 from contextlib import nullcontext
 from typing import Optional, Sequence
 
-from . import contracts, kb_store, ops
+from . import contracts, kb_store, ops, ops_recovery
 from .runtime import MemKBError
 
 _MAX_ARGUMENT_BYTES = 4 * 1024 * 1024
@@ -76,10 +76,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands.add_parser("mcp", help="serve the MCP stdio interface")
     backup = commands.add_parser("backup", help="save online snapshots of the two persistent databases")
     backup.add_argument("--out", required=True, metavar="DIR")
-    restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops.RESTORE_WARNING}")
+    restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops_recovery.RESTORE_WARNING}")
     restore.add_argument("--from", dest="source", required=True, metavar="FILE")
     restore.add_argument("--confirm", action="store_true")
-    purge = commands.add_parser("purge-pref", help=f"permanently clear one preference. {ops.PURGE_BACKUP_WARNING}")
+    purge = commands.add_parser("purge-pref", help=f"permanently clear one preference. {ops_recovery.PURGE_BACKUP_WARNING}")
     purge.add_argument("--pref-id", required=True, metavar="ID")
     purge.add_argument("--confirm", action="store_true")
     commands.add_parser("reindex", help="rebuild the derived knowledge index from the Vault")
@@ -115,11 +115,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(json.dumps(ops.doctor(), indent=2, ensure_ascii=False))
         elif command in ("backup", "restore", "purge-pref", "reindex", "vault-snapshot"):
             operation = {
-                "backup": ops.backup, "restore": ops.restore, "reindex": kb_store.reindex,
-                "vault-snapshot": ops.vault_snapshot, "purge-pref": ops.purge_pref,
+                "backup": ops_recovery.backup, "restore": ops_recovery.restore, "reindex": kb_store.reindex,
+                "vault-snapshot": ops.vault_snapshot, "purge-pref": ops_recovery.purge_pref,
             }[command]
             if command == "restore" and arguments["confirm"]:
-                print(ops.RESTORE_WARNING, file=sys.stderr)
+                print(ops_recovery.RESTORE_WARNING, file=sys.stderr)
             result = operation(**arguments)
             print(json.dumps(result, ensure_ascii=False))
             if command == "purge-pref" and result["status"] == "maintenance_pending":
