@@ -6,7 +6,7 @@ import sys
 from contextlib import nullcontext
 from typing import Optional, Sequence
 
-from . import contracts, kb_store, ops, ops_recovery
+from . import contracts, kb_store, ops, ops_doctor, ops_recovery
 from .runtime import MemKBError
 
 _MAX_ARGUMENT_BYTES = 4 * 1024 * 1024
@@ -100,7 +100,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif command == "print-config":
             print(ops.print_config())
         elif command == "doctor":
-            print(json.dumps(ops.doctor(dsh_config=arguments["dsh_config"]), indent=2, ensure_ascii=False))
+            print(json.dumps(ops_doctor.doctor(dsh_config=arguments["dsh_config"]), indent=2, ensure_ascii=False))
         elif command == "install":
             report = ops.install_workspace(**arguments)
             if report.trigram["status"] == "ready":
@@ -112,7 +112,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"{step.action:7} {step.path} ({step.reason})")
             if not arguments["dry_run"]:
                 print(ops.print_config())
-                print(json.dumps(ops.doctor(), indent=2, ensure_ascii=False))
+                print(json.dumps(ops_doctor.doctor(), indent=2, ensure_ascii=False))
         elif command in ("backup", "restore", "purge-pref", "reindex", "vault-snapshot"):
             operation = {
                 "backup": ops_recovery.backup, "restore": ops_recovery.restore, "reindex": kb_store.reindex,

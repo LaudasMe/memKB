@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace
-from memkb import contracts, ops
+from memkb import contracts, ops, ops_doctor
 
 PACKAGE_ROOT = REPO / "memkb"
 EXPECTED_TOOLS = (
@@ -28,7 +28,7 @@ EXPECTED_TOOLS = (
 ALLOWED_DEPENDENCIES = {
     "__init__": set(),
     "__main__": {"cli"},
-    "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_recovery", "runtime"},
+    "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_doctor", "ops_recovery", "runtime"},
     "contracts": {"runtime", "pref_store", "kb_store", "kb_draft"},
     "db": {"runtime"},
     "kb_draft": {"db", "kb_parser", "kb_resources", "kb_store", "runtime"},
@@ -36,7 +36,8 @@ ALLOWED_DEPENDENCIES = {
     "kb_resources": {"kb_parser", "runtime"},
     "kb_store": {"db", "kb_parser", "kb_resources", "runtime"},
     "mcp_server": {"contracts", "pref_store", "runtime"},
-    "ops": {"db", "kb_draft", "kb_parser", "kb_resources", "kb_store", "pref_store", "runtime"},
+    "ops": {"db", "kb_parser", "runtime"},
+    "ops_doctor": {"db", "kb_draft", "kb_parser", "kb_resources", "kb_store", "ops", "pref_store", "runtime"},
     "ops_recovery": {"db", "kb_draft", "ops", "pref_store", "runtime"},
     "pref_store": {"db", "runtime"},
     "runtime": set(),
@@ -322,7 +323,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
                 "orphan_scan_incomplete": False,
                 "unreadable_notes": [],
             },
-            ops.doctor()["kit_assets"],
+            ops_doctor.doctor()["kit_assets"],
         )
 
     def test_invalid_kit_metadata_vs_invalid_template_files(self):
@@ -333,7 +334,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
             "file_format: [docx]\n---\nbody\n",
         )
         (self.ws.vault / "_assets/kits/a.docx").write_bytes(b"a")
-        report = ops.doctor()["kit_assets"]
+        report = ops_doctor.doctor()["kit_assets"]
         self.assertEqual("attention", report["status"])
         self.assertFalse(report["orphan_scan_incomplete"])
         self.assertNotIn("warning", report)
@@ -344,7 +345,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
             "---\nid: m2\ntitle: M2\ntype: kit\nstatus: verified\ntags: [t]\n"
             "updated_at: 2026-12-23\nsummary: s\ntemplate_files: scalar-bad\n---\nbody\n",
         )
-        report2 = ops.doctor()["kit_assets"]
+        report2 = ops_doctor.doctor()["kit_assets"]
         self.assertTrue(report2["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report2["warning"])
 
@@ -364,7 +365,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
         outside.mkdir()
         (self.ws.vault / "20-decisions/sym-sub").symlink_to(outside)
 
-        report = ops.doctor()["kit_assets"]
+        report = ops_doctor.doctor()["kit_assets"]
         self.assertEqual("attention", report["status"])
         self.assertTrue(report["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report["warning"])
@@ -398,7 +399,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
         kits_outside.mkdir()
         kits_dir.symlink_to(kits_outside)
 
-        report = ops.doctor()["kit_assets"]
+        report = ops_doctor.doctor()["kit_assets"]
         self.assertEqual("attention", report["status"])
         self.assertTrue(report["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report["warning"])
@@ -414,7 +415,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
         shutil.rmtree(assets_dir)
         assets_dir.symlink_to(outside)
 
-        report = ops.doctor()["kit_assets"]
+        report = ops_doctor.doctor()["kit_assets"]
         self.assertEqual("attention", report["status"])
         self.assertTrue(report["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report["warning"])
@@ -452,7 +453,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
             "template_files: [_assets/kits/hist-parent/sub/active.docx]\n---\nbody\n",
         )
 
-        report = ops.doctor()["kit_assets"]
+        report = ops_doctor.doctor()["kit_assets"]
         self.assertEqual("attention", report["status"])
         self.assertEqual([], report["historical_only_assets"])
         self.assertEqual([], report["orphan_assets"])
@@ -498,7 +499,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
             return real_listdir(path)
 
         with patch("os.listdir", side_effect=fake_listdir):
-            report = ops.doctor()["kit_assets"]
+            report = ops_doctor.doctor()["kit_assets"]
         self.assertTrue(report["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report["warning"])
         self.assertNotIn("_assets/kits/unreadable-dir", report["orphan_assets"])
@@ -510,8 +511,8 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
                 raise OSError("stat failed")
             return real_stat(path, *args, **kwargs)
 
-        with patch("memkb.ops.os.stat", side_effect=fake_stat):
-            stat_report = ops.doctor()["kit_assets"]
+        with patch("memkb.ops_doctor.os.stat", side_effect=fake_stat):
+            stat_report = ops_doctor.doctor()["kit_assets"]
         self.assertNotIn("_assets/kits/stat-fail.docx", stat_report["orphan_assets"])
 
         real_lstat = Path.lstat
@@ -522,7 +523,7 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
             return real_lstat(self_path, *args, **kwargs)
 
         with patch.object(Path, "lstat", fake_lstat):
-            lstat_report = ops.doctor()["kit_assets"]
+            lstat_report = ops_doctor.doctor()["kit_assets"]
         self.assertNotIn("_assets/kits/stat-fail.docx", lstat_report["orphan_assets"])
 
 

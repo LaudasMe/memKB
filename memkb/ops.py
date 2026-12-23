@@ -19,10 +19,9 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from . import db, kb_draft, kb_resources, kb_store, pref_store
+from . import db
 from .kb_parser import (
     ASSETS_ROOT,
-    FORMAL_DIRECTORIES,
     KIT_ASSETS_DIR,
     KNOWLEDGE_DIRECTORIES,
     TEMPLATES_DIR,
@@ -45,11 +44,11 @@ from .runtime import (
 
 _REPO = Path(__file__).resolve().parents[1]
 _VAULT_ASSETS_ROOT = _REPO / "assets/vault"
-_SKILL_SOURCE = _REPO / "assets/skill/memory-kb/SKILL.md"
+SKILL_SOURCE = _REPO / "assets/skill/memory-kb/SKILL.md"
 _COMMAND_SOURCE = _REPO / "bin/memkb"
 _VAULT_IGNORE = ".DS_Store\n.obsidian/workspace.json\n.obsidian/workspace-mobile.json\n"
 _VAULT_DIRS = (*KNOWLEDGE_DIRECTORIES, TEMPLATES_DIR, ASSETS_ROOT, KIT_ASSETS_DIR)
-_VAULT_ASSETS = (
+VAULT_ASSETS = (
     "INDEX.md",
     "治理看板.base",
     f"{TEMPLATES_DIR}/research.md",
@@ -73,7 +72,7 @@ def _read_git_marker(vault: Path, path: Path) -> bytes:
     raise MemKBError("INVALID_CONFIG", f"Invalid local Git marker: {path}")
 
 
-def _existing_git(vault: Path) -> bool:
+def has_valid_git_repository(vault: Path) -> bool:
     mode = existing_path_mode(vault, ".git")
     if mode is None:
         return False
@@ -109,9 +108,9 @@ def _preflight(paths: RuntimePaths) -> None:
     check_directory(vault)
     for directory in _VAULT_DIRS:
         check_real_directory(vault / directory)
-    for name in (".gitignore", *_VAULT_MARKERS, *_VAULT_ASSETS):
-        _vault_file_exists(vault, name)
-    _existing_git(vault)
+    for name in (".gitignore", *_VAULT_MARKERS, *VAULT_ASSETS):
+        vault_file_exists(vault, name)
+    has_valid_git_repository(vault)
 
 
 def check_real_directory(path: Path) -> None:
@@ -123,7 +122,7 @@ def check_real_directory(path: Path) -> None:
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real Vault directory: {path}")
 
 
-def _vault_file_exists(vault: Path, name: str) -> bool:
+def vault_file_exists(vault: Path, name: str) -> bool:
     mode = existing_path_mode(vault, name)
     if mode is not None and not stat.S_ISREG(mode):
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a regular file: {vault / name}")
@@ -136,8 +135,8 @@ def _init_vault_files(vault: Path) -> None:
         path.mkdir(exist_ok=True)
         check_real_directory(path)
 
-    for name in (".gitignore", *_VAULT_MARKERS, *_VAULT_ASSETS):
-        if _vault_file_exists(vault, name):
+    for name in (".gitignore", *_VAULT_MARKERS, *VAULT_ASSETS):
+        if vault_file_exists(vault, name):
             continue
         relative = Path(name)
         if name == ".gitignore":
@@ -150,12 +149,12 @@ def _init_vault_files(vault: Path) -> None:
             atomic_create_text(vault, name, contents)
         except FileExistsError:
             # A concurrent writer may have supplied the asset after our check.
-            if not _vault_file_exists(vault, name):
+            if not vault_file_exists(vault, name):
                 raise
 
 
 def _init_git(vault: Path) -> None:
-    if _existing_git(vault):
+    if has_valid_git_repository(vault):
         return
 
     # Git must own only the staging directory until initialization succeeds.
@@ -172,12 +171,12 @@ def _init_git(vault: Path) -> None:
                 text=True,
             )
             target = resolve_child_path(vault, ".git")
-            if _existing_git(vault):
+            if has_valid_git_repository(vault):
                 return
             try:
                 (Path(staging) / ".git").rename(target)
             except OSError as error:
-                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not _existing_git(vault):
+                if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not has_valid_git_repository(vault):
                     raise
     except subprocess.CalledProcessError as error:
         detail = error.stderr.strip() or f"exit status {error.returncode}"
@@ -235,12 +234,12 @@ class InstallReport:
     trigram: dict
 
 
-def _home_path() -> Path:
+def home_path() -> Path:
     return Path.home().resolve()
 
 
-def _host_paths(*, dsh_config=None) -> dict:
-    home = _home_path()
+def host_paths(*, dsh_config=None) -> dict:
+    home = home_path()
     codex_home = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser().absolute()
     dsh_home = Path(os.environ.get("DSH_HOME") or home / ".dsh").expanduser().absolute()
     return {
@@ -251,7 +250,7 @@ def _host_paths(*, dsh_config=None) -> dict:
 
 
 def protected_host_paths():
-    for path in _host_paths().values():
+    for path in host_paths().values():
         yield path
         try:
             resolved = path.resolve()
@@ -261,18 +260,18 @@ def protected_host_paths():
             yield resolved
 
 
-def _install_targets(home: Path):
+def install_targets(home: Path):
     return home / ".local/bin/memkb", home / ".agents/skills/memory-kb/SKILL.md"
 
 
 def _overlap(first: Path, second: Path) -> bool:
     for left, right in ((first, second), (second, first)):
-        if any(_same_location(left, path) for path in (right, *right.parents)):
+        if any(same_location(left, path) for path in (right, *right.parents)):
             return True
     return False
 
 
-def _same_location(first: Path, second: Path) -> bool:
+def same_location(first: Path, second: Path) -> bool:
     if first == second:
         return True
     try:
@@ -308,7 +307,7 @@ def ensure_private_directory(root: Path, target: Path):
         yield parent
 
 
-def _regular_contents(path: Path, *, dir_fd=None) -> Optional[bytes]:
+def regular_contents(path: Path, *, dir_fd=None) -> Optional[bytes]:
     try:
         descriptor = os.open(
             path.name if dir_fd is not None else path,
@@ -327,12 +326,12 @@ def _regular_contents(path: Path, *, dir_fd=None) -> Optional[bytes]:
         return stream.read()
 
 
-def _correct_link(path: Path) -> bool:
+def correct_link(path: Path) -> bool:
     return path.is_symlink() and path.exists() and path.resolve() == _COMMAND_SOURCE
 
 
 def _link_step(entry: Path) -> InstallStep:
-    if _correct_link(entry):
+    if correct_link(entry):
         return InstallStep("skip", entry, "already linked to this checkout")
     if entry.exists() or entry.is_symlink():
         raise MemKBError("INSTALL_CONFLICT", f"Existing command is not owned by this checkout: {entry}")
@@ -340,7 +339,7 @@ def _link_step(entry: Path) -> InstallStep:
 
 
 def _copy_step(path: Path, content: bytes, reason: str) -> InstallStep:
-    current = _regular_contents(path)
+    current = regular_contents(path)
     if current is None:
         return InstallStep("create", path, reason, content)
     if current == content:
@@ -350,10 +349,10 @@ def _copy_step(path: Path, content: bytes, reason: str) -> InstallStep:
 
 def _asset_steps(paths: RuntimePaths, upgrade: bool):
     vault = paths.vault_root
-    for name in _VAULT_ASSETS:
+    for name in VAULT_ASSETS:
         asset = vault / name
         payload = (_VAULT_ASSETS_ROOT / name).read_bytes()
-        previous = _regular_contents(asset)
+        previous = regular_contents(asset)
         if previous is None:
             yield InstallStep("create", asset, "initialize system asset")
         elif previous == payload:
@@ -380,7 +379,7 @@ def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
     _preflight(paths)
     if sys.version_info < (3, 9) or shutil.which("git") is None:
         raise MemKBError("INSTALL_PREREQUISITE", "Installing memKB requires Python 3.9 or later and Git")
-    entry, skill = _install_targets(home)
+    entry, skill = install_targets(home)
     for path in (entry, skill):
         _require_real_directories(home, path.parent)
         if any(_overlap(root, path) for root in (paths.state_root, paths.vault_root)):
@@ -388,7 +387,7 @@ def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
         if any(_overlap(config, path) for config in protected_host_paths()):
             raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Install target overlaps host configuration: {path}")
 
-    steps = [_link_step(entry), _copy_step(skill, _SKILL_SOURCE.read_bytes(), "bundled memory-kb Skill")]
+    steps = [_link_step(entry), _copy_step(skill, SKILL_SOURCE.read_bytes(), "bundled memory-kb Skill")]
     directories = (
         paths.state_root, paths.vault_root,
         *(paths.vault_root / name for name in _VAULT_DIRS),
@@ -396,16 +395,16 @@ def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
     for directory in directories:
         steps.append(InstallStep("skip" if directory.exists() else "create", directory, "workspace directory"))
     git = paths.vault_root / ".git"
-    steps.append(InstallStep("skip" if _existing_git(paths.vault_root) else "create", git, "local Vault Git"))
+    steps.append(InstallStep("skip" if has_valid_git_repository(paths.vault_root) else "create", git, "local Vault Git"))
     for name in (".gitignore", *_VAULT_MARKERS):
-        exists = _vault_file_exists(paths.vault_root, name)
+        exists = vault_file_exists(paths.vault_root, name)
         steps.append(InstallStep("skip" if exists else "create", paths.vault_root / name, "Vault marker"))
     steps.extend(_asset_steps(paths, upgrade))
     config_path = paths.state_root / "config.json"
     if paths.config is None:
         steps.append(InstallStep("create", config_path, "bind state to Vault"))
     elif upgrade and paths.config.template_version != TEMPLATE_VERSION:
-        previous = _regular_contents(config_path)
+        previous = regular_contents(config_path)
         if previous is None:
             raise MemKBError("INSTALL_CONFLICT", f"Workspace binding changed: {config_path}")
         contents = json.loads(previous)
@@ -442,7 +441,7 @@ def _apply_install_step(paths: RuntimePaths, home: Path, step: InstallStep) -> N
                 _copy_step(step.path, step.content, step.reason)
     elif step.action == "replace":
         if root == paths.state_root and name == "config.json":
-            if _regular_contents(step.path) != step.original:
+            if regular_contents(step.path) != step.original:
                 raise MemKBError("INSTALL_CONFLICT", f"Workspace binding changed: {step.path}")
             # The state lock serializes writers. Keep the original binding visible until publication.
             atomic_replace_text(root, name, contents)
@@ -463,7 +462,7 @@ def _publish_upgrade(root: Path, step: InstallStep, contents: str) -> None:
             try:
                 os.rename(path.name, path.name, src_dir_fd=parent, dst_dir_fd=recovery)
                 try:
-                    if _regular_contents(preserved, dir_fd=recovery) != step.original:
+                    if regular_contents(preserved, dir_fd=recovery) != step.original:
                         raise MemKBError("INSTALL_CONFLICT", f"File changed during upgrade: {path}")
                     atomic_create_text(root, str(path.relative_to(root)), contents)
                 except BaseException as error:
@@ -479,7 +478,7 @@ def _publish_upgrade(root: Path, step: InstallStep, contents: str) -> None:
                         raise MemKBError("INSTALL_CONFLICT", f"File appeared during upgrade: {path}") from error
                     raise
                 # Retain a captured inode if an editor holding it open has changed its bytes.
-                if _regular_contents(preserved, dir_fd=recovery) != step.original:
+                if regular_contents(preserved, dir_fd=recovery) != step.original:
                     raise MemKBError(
                         "INSTALL_CONFLICT", f"Concurrent edit preserved at {preserved}",
                         preserved_path=str(preserved),
@@ -499,8 +498,8 @@ def install_workspace(*, dry_run=False, upgrade_templates=False) -> InstallRepor
     """Preview or perform the same preflighted installation."""
     try:
         paths = resolve_runtime_paths()
-        home = _home_path()
-        trigram = _checked(_check_trigram)
+        home = home_path()
+        trigram = run_checked(_check_trigram)
         steps = _install_plan(paths, home, upgrade_templates)
         if dry_run:
             return InstallReport(steps, trigram)
@@ -525,9 +524,9 @@ def install_workspace(*, dry_run=False, upgrade_templates=False) -> InstallRepor
         raise MemKBError("INSTALL_FAILED", f"Installation failed: {error}") from error
 
 
-def _connection_settings(paths: RuntimePaths) -> dict:
-    entry, _ = _install_targets(_home_path())
-    command = entry if _correct_link(entry) else _COMMAND_SOURCE
+def connection_settings(paths: RuntimePaths) -> dict:
+    entry, _ = install_targets(home_path())
+    command = entry if correct_link(entry) else _COMMAND_SOURCE
     return {
         "command": str(command),
         "args": ["mcp"],
@@ -541,7 +540,7 @@ def _quoted(value) -> str:
 
 def print_config() -> str:
     """Render copyable settings for the selected workspace."""
-    server = _connection_settings(resolve_runtime_paths())
+    server = connection_settings(resolve_runtime_paths())
     command = server["command"]
     environment = server["env"]
     codex = ["codex", "mcp", "add", "memkb"]
@@ -591,7 +590,7 @@ def _toml_value(raw: str):
     raise ValueError("unsupported TOML value in memKB entry")
 
 
-def _codex_server(text: str):
+def codex_server(text: str):
     try:
         import tomllib
     except ImportError:
@@ -651,7 +650,7 @@ def _codex_server_legacy(text: str):
     return server
 
 
-def _agy_server(text: str):
+def agy_server(text: str):
     document = json.loads(text)
     if not isinstance(document, dict) or not isinstance(document.get("mcpServers", {}), dict):
         raise ValueError("mcpServers is not a JSON object")
@@ -739,7 +738,7 @@ def _yaml_server(fields: dict) -> dict:
     return server
 
 
-def _dsh_server(text: str):
+def dsh_server(text: str):
     lines = [
         line for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#") and line.strip() not in ("---", "...")
@@ -775,7 +774,7 @@ def _dsh_server(text: str):
     return found[0]
 
 
-def _check_host(path: Path, parser, expected: Optional[dict], defaults: dict) -> dict:
+def check_host(path: Path, parser, expected: Optional[dict], defaults: dict) -> dict:
     report = {"path": str(path)}
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
@@ -813,7 +812,7 @@ def _check_host(path: Path, parser, expected: Optional[dict], defaults: dict) ->
     for name, value in expected["env"].items():
         try:
             configured = Path(environment.get(name, defaults.get(name)))
-            if not configured.is_absolute() or not _same_location(configured.resolve(), Path(value)):
+            if not configured.is_absolute() or not same_location(configured.resolve(), Path(value)):
                 mismatches.append(name)
         except (AttributeError, TypeError, OSError, RuntimeError, ValueError):
             mismatches.append(name)
@@ -821,7 +820,7 @@ def _check_host(path: Path, parser, expected: Optional[dict], defaults: dict) ->
         mismatches.append("enabled")
     if mismatches:
         return {**report, "status": "invalid", "fields": mismatches}
-    if parser is _dsh_server and server.get("compatibility_only"):
+    if parser is dsh_server and server.get("compatibility_only"):
         return {
             **report, "status": "compatibility_only",
             "reason": "mcpServers fields match; native Cordis requires a loader patch array",
@@ -829,7 +828,7 @@ def _check_host(path: Path, parser, expected: Optional[dict], defaults: dict) ->
     return {**report, "status": "configured"}
 
 
-def _checked(check, *args):
+def run_checked(check, *args):
     try:
         return check(*args)
     except MemKBError as error:
@@ -844,554 +843,11 @@ def _check_trigram() -> dict:
     return {"status": "ready"}
 
 
-def _check_preferences(paths: RuntimePaths, state_lock) -> dict:
-    result = pref_store.diagnose_database(paths, state_lock)
-    preferences = pref_store.read_preferences(paths, state_lock)
-    return {
-        **result,
-        "active_preference_count": len(preferences["preferences"]),
-        "pending_candidate_count": preferences["pending_candidate_count"],
-        "organizer_hint": preferences["organizer_hint"],
-        "view_sync_status": preferences["view_sync_status"],
-    }
+def check_trigram() -> dict:
+    """Probe SQLite FTS5 trigram availability."""
+    return _check_trigram()
 
 
-def _extract_view_filters(view_text: str) -> str:
-    match = re.search(r"(?m)^    filters:\s*\n(.*?)(?=^    (?:order|sort|groupBy|limit|columnSize|summaries|name):|\Z)", view_text, re.S)
-    return match[1] if match else ""
-
-
-def _check_base_views(text: str) -> Optional[str]:
-    blocks = re.split(r"(?m)^\s+- type: table\s*$", text)[1:]
-    views = {}
-    for block in blocks:
-        match = re.search(r"(?m)^\s+name:\s*(.+?)\s*$", block)
-        if match:
-            views[match[1].strip("'\"")] = _extract_view_filters(block)
-    expected_names = ("待审草稿", "缺元数据待整理", "已废弃归档", "复用模板")
-    if len(blocks) != 4 or set(views) != set(expected_names):
-        return "expected four views: 待审草稿, 缺元数据待整理, 已废弃归档, 复用模板"
-    formal_dirs = tuple(FORMAL_DIRECTORIES.keys())
-
-    def has_all_formal(filters_text: str) -> bool:
-        return all(
-            re.search(rf"""file\.inFolder\(\s*["']{re.escape(directory)}["']\s*\)""", filters_text)
-            for directory in formal_dirs
-        )
-
-    if (
-        not has_all_formal(views["待审草稿"])
-        or not re.search(r"""file\.inFolder\(\s*["']00-inbox["']\s*\)""", views["待审草稿"])
-        or not re.search(r"""note\.status\s*==\s*["']draft["']""", views["待审草稿"])
-    ):
-        return "legacy 待审草稿 filters"
-    missing_filters = views["缺元数据待整理"]
-    formal_group = re.split(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters, maxsplit=1)[0]
-    after_status = missing_filters[len(formal_group):] if formal_group != missing_filters else ""
-    kit_missing_group = re.search(
-        r"""(?s)-\s*and:\s*.*?file\.inFolder\(\s*["']50-kits["']\s*\).*?if\(\s*note\.template_files\.isType\("boolean"\)\s*,\s*"boolean"\s*,\s*note\.template_files\s*\)\.isEmpty\(\)""",
-        after_status,
-    )
-    if (
-        not has_all_formal(formal_group)
-        or "00-inbox" in missing_filters
-        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters)
-        or kit_missing_group is None
-    ):
-        return "legacy 缺元数据待整理 filters"
-    if (
-        not has_all_formal(views["已废弃归档"])
-        or "00-inbox" in views["已废弃归档"]
-        or not re.search(r"""note\.status\s*==\s*["']deprecated["']""", views["已废弃归档"])
-    ):
-        return "legacy 已废弃归档 filters"
-    if (
-        not re.search(r"""file\.inFolder\(\s*["']50-kits["']\s*\)""", views["复用模板"])
-        or "00-inbox" in views["复用模板"]
-        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", views["复用模板"])
-    ):
-        return "legacy 复用模板 filters"
-    return None
-
-
-def _check_vault(paths: RuntimePaths) -> dict:
-    diagnostics = kb_store.diagnose_vault(paths)
-    missing = []
-    old = {}
-    for name in _VAULT_ASSETS:
-        try:
-            if not _vault_file_exists(paths.vault_root, name):
-                missing.append(name)
-                continue
-            text = resolve_child_path(paths.vault_root, name).read_text(encoding="utf-8")
-        except (MemKBError, OSError, UnicodeError) as error:
-            old[name] = str(error)
-            continue
-        if name == "INDEX.md":
-            if re.search(r"\bkb\s+promote\b", text):
-                old[name] = "legacy kb promote instructions"
-        elif name.endswith(".base"):
-            problem = _check_base_views(text)
-            if problem is not None:
-                old[name] = problem
-        else:
-            template = parse_frontmatter(text)
-            if template.parse_error or template.fields.get("id") != "":
-                old[name] = "expected a blank template ID and valid frontmatter"
-    git = _checked(lambda: {"status": "ready" if _existing_git(paths.vault_root) else "missing"})
-    status = "attention" if missing or old or diagnostics["missing_directories"] or git["status"] != "ready" else "ready"
-    return {
-        **diagnostics,
-        "status": status,
-        "missing_assets": missing,
-        "old_skeleton": old,
-        "git": git,
-        "history": "Commit Vault history yourself or explicitly run memkb vault-snapshot.",
-    }
-
-
-def _check_vault_templates(paths: RuntimePaths) -> dict:
-    items = []
-    has_error = False
-    for doc_type in FORMAL_DIRECTORIES.values():
-        rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"
-        try:
-            rel_path, expected = kb_resources.load_template_sections(paths, doc_type)
-            items.append({
-                "doc_type": doc_type,
-                "template_rel_path": rel_path,
-                "status": "ready",
-                "expected_sections": list(expected),
-            })
-        except MemKBError as error:
-            has_error = True
-            items.append({
-                "doc_type": doc_type,
-                "template_rel_path": rel_path,
-                "status": "error",
-                "code": error.code,
-                "message": str(error),
-                **error.details,
-            })
-    return {
-        "status": "attention" if has_error else "ready",
-        "templates": items,
-    }
-
-
-def _check_kit_assets(paths: RuntimePaths) -> dict:
-    broken_formal_kits = []
-    invalid_kit_metadata = []
-    pending_draft_kits = []
-    unreadable_notes = []
-    orphan_scan_incomplete = False
-    normal_refs = set()
-    historical_refs = set()
-    normal_ref_inodes = set()
-    normal_dir_inodes = set()
-    normal_parent_inodes = set()
-    historical_ref_inodes = set()
-    historical_dir_inodes = set()
-    historical_parent_inodes = set()
-
-    vault_root = paths.vault_root
-    assets_real, kits_real, assets_ok = kb_resources.resolve_assets_root(vault_root)
-
-    def _on_walk_error(error: OSError, *, fallback: str) -> None:
-        nonlocal orphan_scan_incomplete
-        orphan_scan_incomplete = True
-        failed = getattr(error, "filename", None) or ""
-        try:
-            rel_failed = Path(failed).relative_to(vault_root).as_posix() if failed else fallback
-        except ValueError:
-            rel_failed = fallback
-        unreadable_notes.append({
-            "rel_path": rel_failed,
-            "code": "VAULT_UNAVAILABLE",
-            "message": str(error),
-        })
-
-    def _record_ref_inodes(asset: dict, *, is_historical: bool) -> None:
-        if asset.get("blocked") or not asset.get("exists"):
-            return
-        resolved = Path(asset["resolved_path"])
-        try:
-            info = os.stat(resolved)
-        except OSError:
-            return
-        identity = (info.st_dev, info.st_ino)
-        if is_historical:
-            historical_ref_inodes.add(identity)
-            if asset.get("is_dir"):
-                historical_dir_inodes.add(identity)
-        else:
-            normal_ref_inodes.add(identity)
-            if asset.get("is_dir"):
-                normal_dir_inodes.add(identity)
-        parent = resolved.parent
-        while parent != parent.parent:
-            try:
-                pinfo = os.stat(parent)
-            except OSError:
-                break
-            pid = (pinfo.st_dev, pinfo.st_ino)
-            if is_historical:
-                historical_parent_inodes.add(pid)
-            else:
-                normal_parent_inodes.add(pid)
-            if kits_real is not None and _same_location(parent, kits_real):
-                break
-            if _same_location(parent, assets_real):
-                break
-            parent = parent.parent
-
-    for top_dir in KNOWLEDGE_DIRECTORIES:
-        top_path = vault_root / top_dir
-        if not os.path.lexists(top_path):
-            continue
-        if top_path.is_symlink():
-            orphan_scan_incomplete = True
-            unreadable_notes.append({
-                "rel_path": top_dir,
-                "code": "PATH_BOUNDARY_VIOLATION",
-                "message": "Knowledge directory is a symbolic link",
-            })
-            continue
-        if not top_path.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(
-            top_path, followlinks=False, onerror=lambda err, fb=top_dir: _on_walk_error(err, fallback=fb),
-        ):
-            dirnames.sort()
-            filenames.sort()
-            for dirname in list(dirnames):
-                child_dir = Path(dirpath) / dirname
-                if child_dir.is_symlink():
-                    orphan_scan_incomplete = True
-                    unreadable_notes.append({
-                        "rel_path": child_dir.relative_to(vault_root).as_posix(),
-                        "code": "PATH_BOUNDARY_VIOLATION",
-                        "message": "Skipped symbolic link directory",
-                    })
-                    dirnames.remove(dirname)
-            for filename in filenames:
-                if not filename.lower().endswith(".md"):
-                    continue
-                rel_path = (Path(dirpath) / filename).relative_to(vault_root).as_posix()
-                try:
-                    entry = kb_store.read_note(paths, rel_path)
-                except (MemKBError, OSError, UnicodeError) as error:
-                    orphan_scan_incomplete = True
-                    unreadable_notes.append({
-                        "rel_path": rel_path,
-                        "code": getattr(error, "code", "VAULT_UNAVAILABLE"),
-                        "message": str(error),
-                    })
-                    continue
-                note = entry.note
-                if not entry.is_utf8 or note.parse_error:
-                    orphan_scan_incomplete = True
-                    unreadable_notes.append({
-                        "rel_path": rel_path,
-                        "code": "YAML_PARSE_ERROR" if note.parse_error else "VAULT_UNAVAILABLE",
-                        "message": note.parse_error or "Note is not valid UTF-8",
-                    })
-                    continue
-
-                is_kit = note.doc_type == "kit" or note.raw_type == "kit" or note.rel_path.startswith("50-kits/")
-                if not is_kit:
-                    continue
-
-                if "INVALID_TEMPLATE_FILES" in note.anomalies or "INVALID_KIT_METADATA" in note.anomalies:
-                    invalid_kit_metadata.append({
-                        "rel_path": note.rel_path,
-                        "effective_status": note.effective_status,
-                        "anomalies": list(note.anomalies),
-                        "invalid_fields": list(note.invalid_fields),
-                    })
-                    if "INVALID_TEMPLATE_FILES" in note.anomalies:
-                        orphan_scan_incomplete = True
-
-                inspection = kb_resources.inspect_kit_assets(paths, note.template_files, list_entries=False)
-                is_historical = note.effective_status == "deprecated"
-                for allowed in inspection["template_files"]:
-                    normalized = allowed.rstrip("/")
-                    if is_historical:
-                        historical_refs.add(normalized)
-                    else:
-                        normal_refs.add(normalized)
-                for asset in inspection["resolved_assets"]:
-                    _record_ref_inodes(asset, is_historical=is_historical)
-
-                missing_assets = [
-                    asset["relative_path"]
-                    for asset in inspection["resolved_assets"]
-                    if not asset.get("blocked") and (not asset["exists"] or asset["empty_dir"] is True)
-                ]
-                if note.effective_status in ("verified", "unmarked_formal"):
-                    reasons = []
-                    if not note.template_files and "INVALID_TEMPLATE_FILES" not in note.anomalies:
-                        reasons.append("missing_template_files")
-                    if inspection["blocked_asset_count"] > 0:
-                        reasons.append("boundary_violation")
-                    if inspection["has_symlink_outside"]:
-                        reasons.append("symlink_outside_assets")
-                    if inspection["has_type_mismatch"]:
-                        reasons.append("type_mismatch")
-                    for asset in inspection["resolved_assets"]:
-                        if asset.get("blocked"):
-                            continue
-                        if not asset["exists"] and "asset_missing" not in reasons:
-                            reasons.append("asset_missing")
-                        elif asset["empty_dir"] is True and "empty_dir" not in reasons:
-                            reasons.append("empty_dir")
-                    if reasons:
-                        broken_formal_kits.append({
-                            "rel_path": note.rel_path,
-                            "effective_status": note.effective_status,
-                            "reasons": reasons,
-                            "blocked_asset_count": inspection["blocked_asset_count"],
-                            "missing_assets": missing_assets,
-                        })
-                elif note.effective_status == "draft":
-                    if (
-                        not note.template_files
-                        or inspection["has_missing_or_empty"]
-                        or inspection["has_type_mismatch"]
-                        or inspection["blocked_asset_count"] > 0
-                    ):
-                        pending_draft_kits.append({
-                            "rel_path": note.rel_path,
-                            "effective_status": "draft",
-                            "severity": "info",
-                            "blocked_asset_count": inspection["blocked_asset_count"],
-                            "missing_assets": missing_assets,
-                        })
-
-    historical_only_assets = []
-    orphan_assets = []
-    all_refs = normal_refs | historical_refs
-
-    def _under_any(rel_item: str, refs: set) -> bool:
-        return any(rel_item.startswith(f"{ref}/") for ref in refs)
-
-    def _is_parent_of_any(rel_item: str, refs: set) -> bool:
-        return any(ref.startswith(f"{rel_item}/") for ref in refs)
-
-    def _lstat_id(path: Path) -> Optional[tuple]:
-        try:
-            info = path.lstat()
-            return (info.st_dev, info.st_ino)
-        except OSError:
-            return None
-
-    kits_candidate = vault_root / KIT_ASSETS_DIR
-    mixed_historical_dirs = set()
-    if not assets_ok:
-        orphan_scan_incomplete = True
-    elif os.path.lexists(kits_candidate):
-        if kits_real is None:
-            orphan_scan_incomplete = True
-        elif kits_candidate.is_symlink():
-            orphan_scan_incomplete = True
-        elif kits_real.is_dir():
-            for dirpath, dirnames, filenames in os.walk(
-                kits_real, followlinks=False, onerror=lambda err: _on_walk_error(err, fallback=KIT_ASSETS_DIR),
-            ):
-                dirnames.sort()
-                filenames.sort()
-                dirpath_obj = Path(dirpath)
-                rel_dir_base = dirpath_obj.relative_to(kits_real)
-                in_mixed_historical = dirpath_obj in mixed_historical_dirs
-                for dirname in list(dirnames):
-                    full_dir = dirpath_obj / dirname
-                    rel_item = f"{KIT_ASSETS_DIR}/{(rel_dir_base / dirname).as_posix()}"
-                    item_id = _lstat_id(full_dir)
-                    has_normal_child = (
-                        _is_parent_of_any(rel_item, normal_refs)
-                        or (item_id is not None and item_id in normal_parent_inodes)
-                    )
-                    is_hist_dir = (
-                        rel_item in historical_refs
-                        or (item_id is not None and item_id in historical_dir_inodes)
-                    )
-                    if full_dir.is_symlink():
-                        if (
-                            rel_item in normal_refs
-                            or _under_any(rel_item, normal_refs)
-                            or has_normal_child
-                        ):
-                            pass
-                        elif rel_item in historical_refs:
-                            historical_only_assets.append(rel_item)
-                        elif (
-                            _under_any(rel_item, historical_refs)
-                            or in_mixed_historical
-                            or _is_parent_of_any(rel_item, historical_refs)
-                            or (item_id is not None and item_id in historical_parent_inodes)
-                        ):
-                            pass
-                        else:
-                            orphan_assets.append(rel_item)
-                        dirnames.remove(dirname)
-                        continue
-                    if (
-                        rel_item in normal_refs
-                        or _under_any(rel_item, normal_refs)
-                        or (item_id is not None and item_id in normal_dir_inodes)
-                    ):
-                        dirnames.remove(dirname)
-                        continue
-                    if has_normal_child:
-                        if is_hist_dir or in_mixed_historical:
-                            mixed_historical_dirs.add(full_dir)
-                        continue
-                    if is_hist_dir:
-                        historical_only_assets.append(rel_item)
-                        dirnames.remove(dirname)
-                        continue
-                    if _under_any(rel_item, historical_refs) or in_mixed_historical:
-                        dirnames.remove(dirname)
-                        continue
-                    if (
-                        _is_parent_of_any(rel_item, all_refs)
-                        or (item_id is not None and item_id in historical_parent_inodes)
-                    ):
-                        continue
-                    try:
-                        non_ignored = [
-                            name for name in os.listdir(full_dir)
-                            if name not in kb_resources.IGNORED_ASSET_ENTRIES
-                        ]
-                    except OSError:
-                        orphan_scan_incomplete = True
-                        dirnames.remove(dirname)
-                        continue
-                    if not non_ignored:
-                        orphan_assets.append(rel_item)
-                        dirnames.remove(dirname)
-                for filename in filenames:
-                    if filename in kb_resources.IGNORED_ASSET_ENTRIES:
-                        continue
-                    full_file = dirpath_obj / filename
-                    rel_item = f"{KIT_ASSETS_DIR}/{(rel_dir_base / filename).as_posix()}"
-                    item_id = _lstat_id(full_file)
-                    if (
-                        rel_item in normal_refs
-                        or _under_any(rel_item, normal_refs)
-                        or (item_id is not None and item_id in normal_ref_inodes)
-                    ):
-                        continue
-                    if (
-                        rel_item in historical_refs
-                        or (item_id is not None and item_id in historical_ref_inodes)
-                    ):
-                        historical_only_assets.append(rel_item)
-                        continue
-                    if _under_any(rel_item, historical_refs) or in_mixed_historical:
-                        continue
-                    orphan_assets.append(rel_item)
-
-    historical_only_assets.sort()
-    orphan_assets.sort()
-    has_attention = bool(
-        broken_formal_kits
-        or invalid_kit_metadata
-        or orphan_assets
-        or unreadable_notes
-        or orphan_scan_incomplete
-    )
-    result = {
-        "status": "attention" if has_attention else "ready",
-        "broken_formal_kits": broken_formal_kits,
-        "invalid_kit_metadata": invalid_kit_metadata,
-        "pending_draft_kits": pending_draft_kits,
-        "historical_only_assets": historical_only_assets,
-        "orphan_assets": orphan_assets,
-        "orphan_scan_incomplete": orphan_scan_incomplete,
-        "unreadable_notes": unreadable_notes,
-    }
-    if orphan_scan_incomplete:
-        result["warning"] = (
-            "Orphan asset scan is incomplete because one or more notes could not be parsed; "
-            "verify manually before removing any asset."
-        )
-    return result
-
-
-def _check_entry(entry: Path) -> dict:
-    if _correct_link(entry) and os.access(entry, os.X_OK):
-        status = "ready"
-    elif entry.is_symlink() and not entry.exists():
-        status = "broken"
-    else:
-        status = "invalid" if entry.exists() or entry.is_symlink() else "missing"
-    return {"path": str(entry), "status": status}
-
-
-def _check_skill(skill: Path) -> dict:
-    contents = _regular_contents(skill)
-    if contents is None:
-        status = "missing"
-    elif contents == _SKILL_SOURCE.read_bytes():
-        status = "ready"
-    else:
-        status = "modified"
-    return {"path": str(skill), "status": status}
-
-
-def _check_workspace_databases(paths):
-    with db.state_access(paths.state_root, shared=True) as descriptor:
-        return {
-            "preferences": _checked(_check_preferences, paths, descriptor),
-            "draft_state": _checked(kb_draft.diagnose_database, paths, descriptor),
-            "kb_index": kb_store.diagnose_index(paths, state_lock=descriptor),
-        }
-
-
-def doctor(*, dsh_config=None) -> dict:
-    """Report local and host state without creating files or refreshing derived data."""
-    entry, skill = _install_targets(_home_path())
-    report = {
-        "python": {"version": sys.version.split()[0], "status": "ready" if sys.version_info >= (3, 9) else "error"},
-        "sqlite": {"version": sqlite3.sqlite_version, "trigram": _checked(_check_trigram)},
-        "command": _checked(_check_entry, entry),
-        "skill": _checked(_check_skill, skill),
-    }
-    paths = _checked(resolve_runtime_paths)
-    expected = None
-    defaults = {}
-    if isinstance(paths, RuntimePaths):
-        expected = _connection_settings(paths)
-        default_root = _home_path() / ".memkb"
-        if _same_location(paths.state_root, default_root):
-            default_vault = Path(paths.config.vault_path) if paths.config else _home_path() / "Documents/AgentKB"
-            defaults = {"MEMKB_ROOT": str(default_root), "MEMKB_VAULT": str(default_vault)}
-        report["workspace"] = {
-            "status": "initialized" if paths.config else "missing",
-            "state_root": str(paths.state_root),
-            "state_source": "MEMKB_ROOT" if os.environ.get("MEMKB_ROOT") else "default",
-            "vault_root": str(paths.vault_root),
-            "vault_source": "MEMKB_VAULT" if os.environ.get("MEMKB_VAULT") else (
-                "config.json" if paths.config else "default"
-            ),
-            "config": {
-                "schema_version": paths.config.schema_version, "vault_id": paths.config.vault_id,
-                "template_version": paths.config.template_version,
-            } if paths.config else None,
-        }
-        report["vault"] = _checked(_check_vault, paths)
-        report["vault_templates"] = _checked(_check_vault_templates, paths)
-        report["kit_assets"] = _checked(_check_kit_assets, paths)
-        report["databases"] = _checked(_check_workspace_databases, paths)
-    else:
-        report["workspace"] = paths
-    parsers = {"codex": _codex_server, "agy": _agy_server, "dsh": _dsh_server}
-    report["hosts"] = {
-        name: _check_host(path, parsers[name], expected, defaults)
-        for name, path in _host_paths(dsh_config=dsh_config).items()
-    }
-    return report
 
 
 def bound_workspace(*, restoring=False):
@@ -1408,7 +864,7 @@ def vault_snapshot():
         with db.state_access(paths.state_root):
             if not paths.vault_root.is_dir():
                 raise MemKBError("VAULT_UNAVAILABLE", f"Vault is unavailable: {paths.vault_root}")
-            if not _existing_git(paths.vault_root):
+            if not has_valid_git_repository(paths.vault_root):
                 raise MemKBError("CONFIG_CONFLICT", "Initialize the Vault Git repository first")
             env = {
                 key: value for key, value in os.environ.items()

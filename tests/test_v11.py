@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
-from memkb import __version__, kb_draft, kb_store, ops
+from memkb import __version__, kb_draft, kb_store, ops_doctor
 from memkb.kb_draft import DRAFT_DATABASE, kb_write_draft
 from memkb.kb_parser import classify_note, infer_file_format, parse_frontmatter
 from memkb.kb_store import INDEX_DATABASE, INDEX_SCHEMA_VERSION, kb_map, kb_read, kb_search
@@ -205,7 +205,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "VAULT_UNAVAILABLE", kb_write_draft, **self.draft_args("tpl-missing", doc_type="playbook"),
         )
         self.assertEqual("template_missing", details["reason"])
-        doctor_missing = ops.doctor()["vault_templates"]
+        doctor_missing = ops_doctor.doctor()["vault_templates"]
         self.assertEqual("attention", doctor_missing["status"])
 
         # Corrupted frontmatter
@@ -239,7 +239,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "PATH_BOUNDARY_VIOLATION", kb_write_draft, **self.draft_args("tpl-sym", doc_type="playbook"),
         )
         self.assertEqual("_templates/playbook.md", details["template_rel_path"])
-        doctor_sym = ops.doctor()["vault_templates"]
+        doctor_sym = ops_doctor.doctor()["vault_templates"]
         pb_entry = next(item for item in doctor_sym["templates"] if item["doc_type"] == "playbook")
         self.assertEqual("PATH_BOUNDARY_VIOLATION", pb_entry["code"])
 
@@ -339,7 +339,7 @@ class V11AcceptanceTests(unittest.TestCase):
         # Repeated init is idempotent
         self.assertEqual(0, self.ws.init().returncode)
 
-        report = ops.doctor()
+        report = ops_doctor.doctor()
         self.assertEqual("ready", report["vault"]["status"])
         self.assertEqual({}, report["vault"]["old_skeleton"])
         self.assertEqual("ready", report["vault_templates"]["status"])
@@ -353,7 +353,7 @@ class V11AcceptanceTests(unittest.TestCase):
         mapped = kb_map()
         self.assertEqual({"research", "decision", "playbook", "concept", "kit"}, set(mapped["types"]))
         self.assertEqual([], kb_search(query="secretword")["results"])
-        self.assertEqual(["_assets/kits/secret-doc.md"], ops.doctor()["kit_assets"]["orphan_assets"])
+        self.assertEqual(["_assets/kits/secret-doc.md"], ops_doctor.doctor()["kit_assets"]["orphan_assets"])
 
     def test_at_v11_07_kit_field_validation_and_mutual_exclusion(self):
         # kit missing/empty template_files
@@ -506,7 +506,7 @@ class V11AcceptanceTests(unittest.TestCase):
         self.assertIn("TEMPLATE_ASSET_MISSING", missing_read["warnings"])
         self.assertFalse(missing_read["resolved_assets"][0]["exists"])
         self.assertEqual("missing", missing_read["resolved_assets"][0]["kind_status"])
-        self.assertEqual(1, len(ops.doctor()["kit_assets"]["broken_formal_kits"]))
+        self.assertEqual(1, len(ops_doctor.doctor()["kit_assets"]["broken_formal_kits"]))
 
         # Only restore the asset file on disk (do NOT touch the Markdown note!)
         note_before = snapshot_paths(formal_path)
@@ -518,7 +518,7 @@ class V11AcceptanceTests(unittest.TestCase):
         self.assertEqual([], recovered_read["warnings"])
         self.assertTrue(recovered_read["resolved_assets"][0]["exists"])
         self.assertEqual("file", recovered_read["resolved_assets"][0]["kind_status"])
-        self.assertEqual("ready", ops.doctor()["kit_assets"]["status"])
+        self.assertEqual("ready", ops_doctor.doctor()["kit_assets"]["status"])
         self.assertEqual(note_before, snapshot_paths(formal_path))
 
     def test_at_v11_10_directory_35_entries_empty_dir_and_partial_missing(self):
@@ -657,7 +657,7 @@ class V11AcceptanceTests(unittest.TestCase):
         self.write_vault_file("10-research/corrupt.md", '---\ntitle: "unclosed\n---\n')
 
         before = snapshot_paths(self.ws.vault, self.ws.state)
-        report = ops.doctor()
+        report = ops_doctor.doctor()
         after = snapshot_paths(self.ws.vault, self.ws.state)
         self.assertEqual(before, after)
 
@@ -690,7 +690,7 @@ class V11AcceptanceTests(unittest.TestCase):
         self.assertNotIn("template_version", cols)
 
         before = snapshot_paths(self.ws.state, self.ws.vault)
-        report = ops.doctor()
+        report = ops_doctor.doctor()
         self.assertEqual("ready", report["databases"]["kb_index"]["status"])
         self.assertEqual("1", report["databases"]["kb_index"]["index_schema_version"])
         self.assertEqual(before, snapshot_paths(self.ws.state, self.ws.vault))
@@ -753,12 +753,12 @@ class V11AcceptanceTests(unittest.TestCase):
 
     def test_at_v11_16_base_four_views_validation(self):
         base_text = (REPO / "assets/vault/治理看板.base").read_text(encoding="utf-8")
-        self.assertIsNone(ops._check_base_views(base_text))
+        self.assertIsNone(ops_doctor._check_base_views(base_text))
         self.assertIn("name: 复用模板", base_text)
         self.assertIn("note.template_files", base_text)
         self.assertEqual(3, base_text.count('if(note.id.isType("boolean")') + 2)
         legacy_base = (REPO / "tests/fixtures/v1.0.0-治理看板.base").read_text(encoding="utf-8")
-        self.assertIsNotNone(ops._check_base_views(legacy_base))
+        self.assertIsNotNone(ops_doctor._check_base_views(legacy_base))
 
         # #12: Deleting filter condition while keeping order column must fail check
         tampered_base = base_text.replace(
@@ -768,7 +768,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "",
         )
         self.assertNotEqual(tampered_base, base_text)
-        self.assertIsNotNone(ops._check_base_views(tampered_base))
+        self.assertIsNotNone(ops_doctor._check_base_views(tampered_base))
 
     def test_review_fixes_regression(self):
         # #1: Valid internal symlink & case mismatch must NOT be flagged as orphan by doctor
@@ -806,7 +806,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "---\nid: wrong-kit\ntitle: Wrong Dir\ntype: kit\nstatus: verified\ntags: [t]\n"
             "updated_at: 2026-12-23\nsummary: misplaced\ntemplate_files: [_assets/kits/misplaced.docx]\n---\nbody\n",
         )
-        ka = ops.doctor()["kit_assets"]
+        ka = ops_doctor.doctor()["kit_assets"]
         self.assertNotIn("_assets/kits/real-template.docx", ka["orphan_assets"])
         self.assertNotIn("_assets/kits/misplaced.docx", ka["orphan_assets"])
         self.assertNotIn("_assets/kits/report", ka["historical_only_assets"])
@@ -819,8 +819,8 @@ class V11AcceptanceTests(unittest.TestCase):
                 onerror(PermissionError(13, "Permission denied", str(Path(top) / "locked")))
             return iter(())
 
-        with patch("memkb.ops.os.walk", side_effect=fake_walk):
-            err_ka = ops.doctor()["kit_assets"]
+        with patch("memkb.ops_doctor.os.walk", side_effect=fake_walk):
+            err_ka = ops_doctor.doctor()["kit_assets"]
         self.assertTrue(err_ka["orphan_scan_incomplete"])
         self.assertTrue(err_ka["unreadable_notes"])
 
@@ -893,7 +893,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "updated_at: 2026-12-23\nsummary: via alias dir\n"
             "template_files: [_assets/kits/alias/file.docx]\n---\nok\n",
         )
-        ka = ops.doctor()["kit_assets"]
+        ka = ops_doctor.doctor()["kit_assets"]
         self.assertNotIn("_assets/kits/alias", ka["orphan_assets"])
         self.assertNotIn("_assets/kits/real-bundle/file.docx", ka["orphan_assets"])
 
@@ -936,7 +936,7 @@ class V11AcceptanceTests(unittest.TestCase):
         )
         fifo_read = kb_read(target="kit-fifo")
         self.assertIn("TEMPLATE_ASSET_TYPE_MISMATCH", fifo_read["warnings"])
-        fifo_doctor = ops.doctor()["kit_assets"]["broken_formal_kits"]
+        fifo_doctor = ops_doctor.doctor()["kit_assets"]["broken_formal_kits"]
         fifo_entry = next(item for item in fifo_doctor if item["rel_path"] == "50-kits/fifo-kit.md")
         self.assertIn("type_mismatch", fifo_entry["reasons"])
 
@@ -963,7 +963,7 @@ class V11AcceptanceTests(unittest.TestCase):
             "        - 'note.status != \"deprecated\"'",
         )
         self.assertNotEqual(missing_formal_50, base_text)
-        self.assertIsNotNone(ops._check_base_views(missing_formal_50))
+        self.assertIsNotNone(ops_doctor._check_base_views(missing_formal_50))
 
 
 if __name__ == "__main__":
