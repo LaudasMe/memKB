@@ -1,4 +1,4 @@
-"""Workspace initialization, installation and read-only diagnostics."""
+"""Workspace initialization, installation, diagnostics and recovery."""
 
 import errno
 import json
@@ -22,6 +22,7 @@ from uuid import uuid4
 from . import db, kb_draft, kb_store, pref_store
 from .kb_parser import parse_frontmatter
 from .runtime import (
+    RESTORE_MARKER,
     TEMPLATE_VERSION,
     MemKBError,
     RuntimePaths,
@@ -31,9 +32,11 @@ from .runtime import (
     check_directory,
     existing_path_mode,
     lock_directory,
+    paths_overlap,
     publish_workspace_config,
     resolve_child_path,
     resolve_runtime_paths,
+    verify_directory_lock,
 )
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -838,7 +841,7 @@ def _check_trigram() -> dict:
 _DRAFT_COLUMNS = """SELECT name, type, "notnull", pk FROM pragma_table_info('draft_idempotency')"""
 
 
-def _check_database(paths: RuntimePaths, name: str, tables: tuple) -> dict:
+def _check_database(paths: RuntimePaths, name: str, tables: tuple, state_lock) -> dict:
     queries = [
         ("PRAGMA quick_check", ()),
         ("PRAGMA foreign_key_check", ()),
@@ -846,7 +849,7 @@ def _check_database(paths: RuntimePaths, name: str, tables: tuple) -> dict:
     ]
     if name == kb_draft.DRAFT_DATABASE:
         queries.append((_DRAFT_COLUMNS, ()))
-    rows = db.read_snapshot(paths.state_root, name, queries)
+    rows = db.read_snapshot(paths.state_root, name, queries, state_lock=state_lock) if state_lock is not None else None
     if rows is None:
         return {"status": "missing", "reason": "created on first use"}
     integrity, foreign_keys, existing_tables, *columns = rows
@@ -864,13 +867,13 @@ def _check_database(paths: RuntimePaths, name: str, tables: tuple) -> dict:
     return {"status": "ready"}
 
 
-def _check_preferences(paths: RuntimePaths) -> dict:
+def _check_preferences(paths: RuntimePaths, state_lock) -> dict:
     result = _check_database(
         paths, pref_store.DATABASE,
         ("shared_preferences", "preference_candidates", "preference_statement_history",
-         "idempotency_keys", "view_sync_meta"),
+         "idempotency_keys", "view_sync_meta"), state_lock,
     )
-    preferences = pref_store.pref_read()
+    preferences = pref_store.read_preferences(paths, state_lock)
     return {
         **result,
         "active_preference_count": len(preferences["preferences"]),
@@ -947,6 +950,15 @@ def _check_skill(skill: Path) -> dict:
     return {"path": str(skill), "status": status}
 
 
+def _check_workspace_databases(paths):
+    with db.state_access(paths.state_root, shared=True) as descriptor:
+        return {
+            "preferences": _checked(_check_preferences, paths, descriptor),
+            "draft_state": _checked(_check_database, paths, kb_draft.DRAFT_DATABASE, ("draft_idempotency",), descriptor),
+            "kb_index": kb_store.diagnose_index(paths, state_lock=descriptor),
+        }
+
+
 def doctor(*, dsh_config=None) -> dict:
     """Report local and host state without creating files or refreshing derived data."""
     entry, skill = _install_targets(_home_path())
@@ -979,11 +991,7 @@ def doctor(*, dsh_config=None) -> dict:
             } if paths.config else None,
         }
         report["vault"] = _checked(_check_vault, paths)
-        report["databases"] = {
-            "preferences": _checked(_check_preferences, paths),
-            "draft_state": _checked(_check_database, paths, kb_draft.DRAFT_DATABASE, ("draft_idempotency",)),
-            "kb_index": _checked(kb_store.diagnose_index, paths),
-        }
+        report["databases"] = _checked(_check_workspace_databases, paths)
     else:
         report["workspace"] = paths
     parsers = {"codex": _codex_server, "agy": _agy_server, "dsh": _dsh_server}
@@ -992,3 +1000,616 @@ def doctor(*, dsh_config=None) -> dict:
         for name, path in _host_paths(dsh_config=dsh_config).items()
     }
     return report
+
+
+_MANIFEST = "manifest.json"
+_DATABASES = (pref_store.DATABASE, kb_draft.DRAFT_DATABASE)
+_RESTORE_WARNING = "Restoring an older snapshot may roll back recent revocations and request receipts."
+
+
+def _sync_directory(path):
+    # Flush renames and removals independently of the SQLite file data.
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_file(path):
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
+def _sync_restore_view(paths):
+    _fsync_file(paths.state_root / pref_store.VIEW_PATH)
+    _fsync_file(paths.state_root / pref_store.DATABASE)
+    wal = paths.state_root / (pref_store.DATABASE + "-wal")
+    if wal.exists():
+        _fsync_file(wal)
+    _sync_directory(paths.state_root / "views")
+    _sync_directory(paths.state_root)
+
+
+def _absolute_backup_path(location):
+    try:
+        return Path(location).expanduser().absolute()
+    except RuntimeError as error:
+        raise MemKBError("INVALID_ARGUMENT", f"Cannot expand backup path: {location}") from error
+
+
+def _backup_path(paths, location):
+    path = _absolute_backup_path(location)
+    try:
+        physical = path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Cannot resolve backup path: {path}") from error
+    if path.is_symlink() or any(
+        paths_overlap(candidate, protected)
+        for candidate in (path, physical)
+        for protected in (paths.vault_root, *_protected_host_paths())
+    ):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Unsafe backup path: {path}")
+    if paths_overlap(physical, paths.state_root):
+        # Only the dedicated directory may hold ordinary backup packages.
+        backups = paths.state_root / "backups"
+        if backups.resolve() != backups:
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real backup directory: {backups}")
+        if physical != backups:
+            resolve_child_path(backups, physical)
+    return physical
+
+
+@contextmanager
+def _private_reader(directory_fd, name):
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Symbolic link is not a package file: {name}") from error
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a private regular file: {name}")
+        yield stream
+
+
+@contextmanager
+def _directory_fd(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        try:
+            descriptor = os.open(path.anchor, flags)
+            stack.callback(os.close, descriptor)
+            for part in path.parts[1:]:
+                descriptor = os.open(part, flags, dir_fd=descriptor)
+                stack.callback(os.close, descriptor)
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real package directory: {path}") from error
+            raise
+        verify_directory_lock(path, descriptor)
+        yield descriptor
+
+
+@contextmanager
+def _private_writer(directory_fd, name):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(name, flags, 0o600, dir_fd=directory_fd), "wb") as stream:
+        yield stream
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _package_data(directory_fd, name):
+    with _private_reader(directory_fd, name) as stream:
+        raw = stream.read(64 * 1024 + 1)
+    if len(raw) > 64 * 1024:
+        raise ValueError(f"Package metadata is too large: {name}")
+    return raw
+
+
+def _transfer(directory_fd, name, destination_fd=None, *, destination_name=None):
+    digest = sha256()
+    with _private_reader(directory_fd, name) as source, ExitStack() as stack:
+        before = os.fstat(source.fileno())
+        target = None if destination_fd is None else stack.enter_context(
+            _private_writer(destination_fd, destination_name or name)
+        )
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+            if target is not None:
+                target.write(chunk)
+        after = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            not os.path.samestat(before, after)
+            or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        ):
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Package file changed while reading: {name}")
+    return digest.hexdigest()
+
+
+def _initialize_draft(connection):
+    connection.execute(kb_draft._SCHEMA)
+
+
+class _InvalidSnapshot(sqlite3.DatabaseError):
+    pass
+
+
+class _UninitializedDraft(_InvalidSnapshot):
+    pass
+
+
+def _check_preference_value_types(connection):
+    for table in ("shared_preferences", "preference_statement_history", "preference_candidates",
+                  "idempotency_keys", "view_sync_meta"):
+        checks = []
+        for column, kind in connection.execute(
+            "SELECT name, lower(type) FROM pragma_table_info(?) WHERE upper(type) IN ('INTEGER', 'TEXT')", (table,)
+        ):
+            quoted = '"' + column.replace('"', '""') + '"'
+            checks.append(f"typeof({quoted}) NOT IN ('null', '{kind}')")
+        if checks and connection.execute(f"SELECT 1 FROM {table} WHERE {' OR '.join(checks)} LIMIT 1").fetchone():
+            raise _InvalidSnapshot(f"Invalid value type in preference table {table}")
+    for (receipt,) in connection.execute("SELECT response_json FROM idempotency_keys"):
+        if not isinstance(json.loads(receipt), dict):
+            raise ValueError("Invalid preference request receipt")
+
+
+def _validate_packaged_database(path):
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        if connection.execute("PRAGMA foreign_key_check").fetchone():
+            raise _InvalidSnapshot(f"Foreign key check failed for {path.name}")
+        if path.name == pref_store.DATABASE:
+            try:
+                pref_store.validate_database(connection)
+            except sqlite3.DatabaseError as error:
+                if type(error) is not sqlite3.DatabaseError:
+                    raise
+                raise _InvalidSnapshot(str(error)) from error
+            connection.row_factory = sqlite3.Row
+            view = connection.execute(
+                "SELECT last_commit_seq, last_rendered_seq FROM view_sync_meta WHERE view_name = ?",
+                (pref_store.VIEW_NAME,),
+            ).fetchone()
+            if any(type(sequence) is not int or sequence < 0 for sequence in view):
+                raise _InvalidSnapshot("Invalid preference view sequence")
+            try:
+                _check_preference_value_types(connection)
+                pref_store.view_snapshot(connection)
+                for row in connection.execute(
+                    "SELECT created_at FROM preference_candidates WHERE status = 'PENDING'"
+                ):
+                    pref_store._parse_timestamp(row[0])
+            except (AttributeError, TypeError, ValueError, RecursionError) as error:
+                raise _InvalidSnapshot("Preference snapshot cannot produce a valid view or request receipt") from error
+            return max(view)
+        if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            raise _UninitializedDraft("Draft store exists without an initialized schema")
+        with closing(sqlite3.connect(":memory:")) as schema:
+            _initialize_draft(schema)
+            expected = schema.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+        if (
+            connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+            or connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() != expected
+        ):
+            raise _InvalidSnapshot("Draft database integrity or schema check failed")
+        for row in connection.execute(
+            "SELECT request_id, payload_hash, note_id, initial_rel_path, write_state, indexed,"
+            " response_json, created_at, updated_at FROM draft_idempotency"
+        ):
+            request, digest, note_id, rel_path, state, indexed, response, created, updated = row
+            try:
+                if (
+                    any(not isinstance(value, str) for value in
+                        (request, digest, note_id, rel_path, state, response, created, updated))
+                    or type(indexed) is not int or indexed not in (0, 1)
+                    or not isinstance(json.loads(response), dict)
+                ):
+                    raise ValueError("invalid value in draft request")
+            except (TypeError, ValueError, RecursionError) as error:
+                raise _InvalidSnapshot(f"Invalid draft request row: {request!r}") from error
+        return None
+
+
+def _bound_workspace(*, restoring=False):
+    paths = resolve_runtime_paths(allow_restore=restoring)
+    if paths.config is None:
+        raise MemKBError("CONFIG_CONFLICT", "Initialize the workspace before backing up or restoring it")
+    return paths
+
+
+@contextmanager
+def _backup_destination(directory):
+    """Stage an entire package beside its destination and publish one directory entry."""
+    with _install_directory(Path(directory.anchor), directory.parent) as parent:
+        verify_directory_lock(directory.parent, parent)
+        try:
+            existing = os.open(
+                directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent,
+            )
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if error.errno in (errno.ENOTDIR, errno.ELOOP):
+                raise MemKBError("BACKUP_CONFLICT", f"Backup destination is not a real directory: {directory}") from error
+            raise
+        else:
+            try:
+                if os.listdir(existing):
+                    raise MemKBError("BACKUP_CONFLICT", f"Backup destination is not empty: {directory}")
+            finally:
+                os.close(existing)
+        name = f".memkb-backup-{uuid4().hex}"
+        os.mkdir(name, 0o700, dir_fd=parent)
+        stage = directory.parent / name
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        descriptor = os.open(name, flags, dir_fd=parent)
+        try:
+            yield descriptor
+            os.fsync(descriptor)
+            verify_directory_lock(directory.parent, parent)
+            verify_directory_lock(stage, descriptor)
+            try:
+                os.rename(name, directory.name, src_dir_fd=parent, dst_dir_fd=parent)
+            except OSError as error:
+                if error.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+                    raise MemKBError("BACKUP_CONFLICT", f"Backup destination changed: {directory}") from error
+                raise
+            os.fsync(parent)
+        finally:
+            try:
+                if stage.exists() and os.path.samestat(stage.lstat(), os.fstat(descriptor)):
+                    shutil.rmtree(stage)
+            finally:
+                os.close(descriptor)
+
+
+def _preserve_database_files(root, name, output_fd, *, prefix):
+    originals = {}
+    with _directory_fd(root) as source:
+        for suffix, info in db._database_files(root, name).items():
+            if info is None:
+                continue
+            filename = f"{prefix}-{name}{suffix}"
+            digest = _transfer(source, name + suffix, output_fd, destination_name=filename)
+            if digest != _transfer(output_fd, filename):
+                raise OSError(f"Rescue copy failed checksum verification: {filename}")
+            originals[filename] = digest
+    if f"{prefix}-{name}" not in originals:
+        raise OSError(f"Database disappeared before it could be preserved: {name}")
+    return originals
+
+
+def _database_damage(error):
+    # Python 3.9 does not expose sqlite_errorcode. Only known SQLite corruption
+    # diagnostics qualify, never ordinary permission, I/O or busy failures.
+    code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return (
+        isinstance(error, _InvalidSnapshot)
+        or code in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
+        or str(error) in ("database disk image is malformed", "file is not a database")
+        or str(error).startswith(("malformed database schema", "Could not decode to UTF-8 column"))
+    )
+
+
+def _read_surviving_view_sequence(snapshot):
+    try:
+        with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+            connection.execute("PRAGMA trusted_schema=OFF")
+            row = connection.execute(pref_store._VIEW_META_SQL, (pref_store.VIEW_NAME,)).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    if row is not None and all(type(value) is int and value >= 0 for value in row[:2]):
+        return max(row[:2])
+    return None
+
+
+def _export_database(root, work, work_fd, output_fd, name, initialize, *, rescue):
+    snapshot = work / name
+    try:
+        # A damaged header is an independent corruption signal. SQLite can
+        # otherwise report READONLY_RECOVERY first when old journals exist.
+        with _directory_fd(root) as source_fd:
+            try:
+                with _private_reader(source_fd, name) as stream:
+                    header = stream.read(16)
+            except FileNotFoundError:
+                header = b""
+            if header and header != b"SQLite format 3\x00":
+                raise _InvalidSnapshot(f"Invalid SQLite header in {name}")
+        present = db.online_backup(root, name, snapshot, initialize)
+        try:
+            sequence = _validate_packaged_database(snapshot)
+        except _UninitializedDraft:
+            with closing(sqlite3.connect(snapshot)) as connection:
+                initialize(connection)
+            sequence = _validate_packaged_database(snapshot)
+            status = "uninitialized"
+        else:
+            status = "snapshot" if present else "missing"
+    except sqlite3.DatabaseError as error:
+        if not rescue or not _database_damage(error):
+            raise
+        originals = _preserve_database_files(root, name, output_fd, prefix="damaged")
+        sequence = _read_surviving_view_sequence(snapshot) if name == pref_store.DATABASE else None
+        return {
+            "source_present": True, "status": "damaged", "preserved_files": originals, "reason": str(error),
+        }, sequence
+    digest = _transfer(work_fd, name, output_fd)
+    entry = {"sha256": digest, "source_present": present, "status": status}
+    if rescue and status == "uninitialized":
+        entry["preserved_files"] = _preserve_database_files(root, name, output_fd, prefix="uninitialized")
+    return entry, sequence
+
+
+def _write_backup(paths, directory, *, rescue=False):
+    """Export both stores before atomically publishing the package."""
+    manifest = {"version": 1, "vault_id": paths.config.vault_id, "databases": {}}
+    sequence = None
+    with _backup_destination(directory) as output:
+        with tempfile.TemporaryDirectory(prefix=".backup-work-", dir=paths.state_root) as work:
+            with _directory_fd(Path(work)) as work_fd:
+                for name, initialize in zip(_DATABASES, (pref_store.initialize_schema, _initialize_draft)):
+                    entry, view_sequence = _export_database(
+                        paths.state_root, Path(work), work_fd, output, name, initialize, rescue=rescue,
+                    )
+                    manifest["databases"][name] = entry
+                    if name == pref_store.DATABASE:
+                        sequence = view_sequence
+        manifest["restorable"] = all(entry["status"] != "damaged" for entry in manifest["databases"].values())
+        with _private_writer(output, _MANIFEST) as stream:
+            stream.write((json.dumps(manifest, indent=2) + "\n").encode())
+    return {"manifest": str(directory / _MANIFEST), **manifest}, sequence
+
+
+def backup(*, out):
+    paths = _bound_workspace()
+    try:
+        with kb_draft._draft_lock(paths), lock_directory(paths.state_root) as descriptor:
+            paths = resolve_runtime_paths(state_lock=descriptor)
+            package, _ = _write_backup(paths, _backup_path(paths, out))
+            return package
+    except (OSError, sqlite3.Error) as error:
+        raise MemKBError("BACKUP_FAILED", f"Backup failed: {error}") from error
+
+
+def _manifest_data(raw, vault_id):
+    try:
+        manifest = json.loads(raw)
+        if (
+            not isinstance(manifest, dict)
+            or type(manifest.get("version")) is not int or manifest["version"] != 1
+            or manifest.get("vault_id") != vault_id
+            or not isinstance(manifest.get("databases"), dict)
+            or set(manifest["databases"]) != set(_DATABASES)
+        ):
+            raise ValueError("Unsupported manifest or backup belongs to a different workspace")
+        if manifest.get("restorable") is False:
+            raise ValueError("This rescue package includes damaged originals and is not a restore source")
+        for entry in manifest["databases"].values():
+            if (
+                not isinstance(entry, dict)
+                or entry.get("status", "snapshot") not in ("snapshot", "missing", "uninitialized")
+                or type(entry.get("source_present")) is not bool
+                or not isinstance(entry.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+            ):
+                raise ValueError("Invalid database checksum or source state")
+    except (ValueError, RecursionError) as error:
+        raise MemKBError("INVALID_BACKUP", f"Invalid backup manifest: {error}") from error
+    return manifest, sha256(raw).hexdigest()
+
+
+def _read_manifest(source_fd, name):
+    try:
+        return _package_data(source_fd, name)
+    except (FileNotFoundError, ValueError) as error:
+        raise MemKBError("INVALID_BACKUP", f"Cannot read backup manifest {name}: {error}") from error
+
+
+def _verify_restore_files(directory, directory_fd, manifest, *, copy_to=None):
+    try:
+        view_sequence = None
+        with ExitStack() as stack:
+            copy_fd = None if copy_to is None else stack.enter_context(_directory_fd(copy_to))
+            for name in _DATABASES:
+                if _transfer(directory_fd, name, copy_fd) != manifest["databases"][name]["sha256"]:
+                    raise MemKBError("INVALID_BACKUP", f"Checksum does not match for {name}")
+                verify_directory_lock(copy_to or directory, copy_fd if copy_to is not None else directory_fd)
+                sequence = _validate_packaged_database((copy_to or directory) / name)
+                if sequence is not None:
+                    view_sequence = sequence
+        return view_sequence
+    except (FileNotFoundError, sqlite3.Error) as error:
+        raise MemKBError("INVALID_BACKUP", f"Invalid database snapshot: {error}") from error
+
+
+def _begin_restore(paths, source, requested):
+    root = paths.state_root
+    _check_vault_directory(root / Path(pref_store.VIEW_PATH).parent)
+    disk_sequence = pref_store._view_sequence(paths) or 0
+    staging = Path(tempfile.mkdtemp(prefix=".restore-data-", dir=root))
+    try:
+        with _directory_fd(source.parent) as source_fd, _directory_fd(staging) as staging_fd:
+            raw = _read_manifest(source_fd, source.name)
+            manifest, identity = _manifest_data(raw, paths.config.vault_id)
+            backup_seq = _verify_restore_files(source.parent, source_fd, manifest, copy_to=staging)
+            with _private_writer(staging_fd, _MANIFEST) as stream:
+                stream.write(raw)
+            os.fsync(staging_fd)
+        backups = _backup_path(paths, root / "backups")
+        current, current_seq = _write_backup(paths, backups / f"before-restore-{uuid4().hex}", rescue=True)
+        sequence = max(backup_seq, current_seq or 0, disk_sequence) + 1
+        if sequence >= 2**63 - 1:
+            raise MemKBError("RESTORE_FAILED", "Preference view sequence has no space for the next preference write")
+        state = {
+            "identity": identity, "source": str(requested), "directory": staging.name, "sequence": sequence,
+            "previous_backup": current["manifest"], "pre_backup_databases": current["databases"],
+        }
+        # The exclusive state lock guarantees a single publisher. A rename
+        # creates the marker with link count one even if killed immediately.
+        atomic_replace_text(root, RESTORE_MARKER, json.dumps(state) + "\n")
+        return state, staging
+    except BaseException:
+        if not (root / RESTORE_MARKER).exists():
+            shutil.rmtree(staging)
+        raise
+
+
+def _restore_state(root_fd):
+    try:
+        state = json.loads(_package_data(root_fd, RESTORE_MARKER))
+        if (
+            not isinstance(state, dict)
+            or not isinstance(state.get("directory"), str)
+            or not re.fullmatch(r"\.restore-data-[A-Za-z0-9_]+", state["directory"])
+            or not isinstance(state.get("identity"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", state["identity"])
+            or not isinstance(state.get("source"), str)
+            or not Path(state["source"]).is_absolute()
+            or type(state.get("sequence")) is not int or not 1 <= state["sequence"] < 2**63 - 1
+            or not isinstance(state.get("previous_backup"), str)
+            or not isinstance(state.get("pre_backup_databases"), dict)
+        ):
+            raise ValueError("Invalid recovery marker")
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError) as error:
+        raise MemKBError("RESTORE_FAILED", f"Cannot read recovery marker: {error}") from error
+    return state
+
+
+def _resume_restore(paths, state, source, requested):
+    try:
+        with _directory_fd(source.parent) as source_fd:
+            raw = _package_data(source_fd, source.name)
+    except FileNotFoundError:
+        if str(requested) != state["source"]:
+            raise MemKBError("RESTORE_IN_PROGRESS", "Retry the incomplete restore using its original manifest path")
+    except ValueError as error:
+        raise MemKBError("RESTORE_IN_PROGRESS", "The selected manifest differs from the ongoing restore") from error
+    else:
+        if sha256(raw).hexdigest() != state["identity"]:
+            raise MemKBError("RESTORE_IN_PROGRESS", "The selected manifest differs from the ongoing restore")
+    staging = resolve_child_path(paths.state_root, state["directory"])
+    if staging != paths.state_root / state["directory"]:
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real recovery staging directory: {staging}")
+    with _directory_fd(staging) as staging_fd:
+        manifest, identity = _manifest_data(_read_manifest(staging_fd, _MANIFEST), paths.config.vault_id)
+        if identity != state["identity"]:
+            raise MemKBError("RESTORE_FAILED", "Private recovery manifest checksum differs from the marker")
+        _verify_restore_files(staging, staging_fd, manifest)
+    return staging
+
+
+def _replace_live_database(root, staging, name):
+    # WAL and rollback journals from the previous inode must never be used
+    # with the snapshot. The recovery marker remains visible across every step.
+    files = db._database_files(root, name)
+    with _directory_fd(root) as root_fd, _directory_fd(staging) as staging_fd:
+        temporary = f".publish-{uuid4().hex}"
+        try:
+            _transfer(staging_fd, name, staging_fd, destination_name=temporary)
+            verify_directory_lock(root, root_fd)
+            for suffix, info in files.items():
+                if suffix and info is not None:
+                    os.unlink(name + suffix, dir_fd=root_fd)
+            os.replace(temporary, name, src_dir_fd=staging_fd, dst_dir_fd=root_fd)
+            os.fsync(root_fd)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=staging_fd)
+            except FileNotFoundError:
+                pass
+
+
+def _publish_restored_view(paths, sequence, descriptor):
+    with db.write_connection(
+        paths.state_root, pref_store.DATABASE, create=False, state_lock=descriptor, allow_restore=True,
+    ) as connection:
+        with db.write_transaction(connection):
+            connection.execute(
+                "UPDATE view_sync_meta SET last_commit_seq = ?, last_rendered_seq = 0, last_error = NULL "
+                "WHERE view_name = ?",
+                (sequence, pref_store.VIEW_NAME),
+            )
+            snapshot = pref_store.view_snapshot(connection)
+    warning = pref_store.refresh_view(paths, snapshot, state_lock=descriptor, restoring=True)
+    if warning is not None:
+        raise MemKBError("RESTORE_FAILED", warning)
+    _sync_restore_view(paths)
+
+
+def restore(*, source, confirm):
+    if confirm is not True:
+        raise MemKBError("CONFIRMATION_REQUIRED", f"{_RESTORE_WARNING} Rerun with --confirm to continue.")
+    paths = _bound_workspace(restoring=True)
+    root = paths.state_root
+    try:
+        with kb_draft._draft_lock(paths, allow_restore=True), lock_directory(root) as descriptor:
+            paths = resolve_runtime_paths(state_lock=descriptor, allow_restore=True)
+            requested = _absolute_backup_path(source)
+            source_path = _backup_path(paths, requested)
+            state = _restore_state(descriptor)
+            if state is None:
+                state, staging = _begin_restore(paths, source_path, requested)
+            else:
+                staging = _resume_restore(paths, state, source_path, requested)
+            # Also sync on retry if the first process exited just after publishing the marker.
+            os.fsync(descriptor)
+            for name in _DATABASES:
+                verify_directory_lock(root, descriptor)
+                _replace_live_database(root, staging, name)
+            _publish_restored_view(paths, state["sequence"], descriptor)
+            os.unlink(RESTORE_MARKER, dir_fd=descriptor)
+            os.fsync(descriptor)
+            # Once the marker is removed, the complete restored state stands
+            # on its own. Cleanup may be interrupted without invalidating it.
+            shutil.rmtree(staging, ignore_errors=True)
+        return {
+            "previous_backup": state["previous_backup"], "view_sequence": state["sequence"],
+            "pre_backup_databases": state["pre_backup_databases"],
+        }
+    except (OSError, sqlite3.Error) as error:
+        raise MemKBError("RESTORE_FAILED", f"Restore failed: {error}") from error
+
+
+def vault_snapshot():
+    """Stage and commit the current Vault in its own local Git repository."""
+    paths = _bound_workspace()
+    try:
+        with db.state_access(paths.state_root):
+            if not paths.vault_root.is_dir():
+                raise MemKBError("VAULT_UNAVAILABLE", f"Vault is unavailable: {paths.vault_root}")
+            if not _existing_git(paths.vault_root):
+                raise MemKBError("CONFIG_CONFLICT", "Initialize the Vault Git repository first")
+            env = {
+                key: value for key, value in os.environ.items()
+                if not key.startswith("GIT_") or key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+            }
+            command = [
+                "git", "-C", str(paths.vault_root), "-c", "core.hooksPath=/dev/null",
+                "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false",
+            ]
+
+            def git(*arguments, check=True):
+                return subprocess.run(
+                    [*command, *arguments], env=env, check=check, capture_output=True, text=True,
+                )
+
+            git("add", "-A", "--", ".")
+            different = git("diff", "--cached", "--quiet", "--exit-code", check=False)
+            if different.returncode == 1:
+                git("commit", "-m", "Snapshot memKB Vault")
+            elif different.returncode != 0:
+                raise MemKBError("GIT_SNAPSHOT_FAILED", different.stderr.strip())
+            return {"committed": different.returncode == 1, "commit": git("rev-parse", "HEAD").stdout.strip()}
+    except subprocess.CalledProcessError as error:
+        raise MemKBError("GIT_SNAPSHOT_FAILED", error.stderr.strip() or str(error)) from error
+    except OSError as error:
+        raise MemKBError("GIT_SNAPSHOT_FAILED", str(error)) from error

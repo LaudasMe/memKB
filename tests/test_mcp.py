@@ -527,6 +527,73 @@ class MCPAcceptance(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
 
+    def test_connected_mcp_blocks_all_domains_between_database_switches(self):
+        self.init_workspace()
+        earlier = self.cli("pref", "upsert", **DIRECT)
+        draft = self.cli("kb", "write-draft", **DRAFT)
+        destination = self.workspace.root / "backup"
+        saved = self.workspace.run([self.entry, "backup", "--out", str(destination)])
+        self.assertEqual(0, saved.returncode, saved.stderr)
+        manifest = destination / "manifest.json"
+        self.cli("pref", "upsert", **dict(DIRECT, request_id="later", statement="Later preference"))
+        self.cli("kb", "write-draft", **dict(DRAFT, request_id="later", title="Later draft"))
+        interrupt = """
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+from memkb import ops
+replace = ops._replace_live_database
+def stop():
+    os.kill(os.getpid(), signal.SIGKILL)
+def stop_after_first(*args):
+    replace(*args)
+    stop()
+if sys.argv[3] == "first-db":
+    ops._replace_live_database = stop_after_first
+else:
+    ops._publish_restored_view = lambda *args: stop()
+ops.restore(source=sys.argv[2], confirm=True)
+"""
+        with subprocess.Popen(
+            [self.entry, "mcp"], cwd=self.workspace.working_directory, env=self.workspace.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as connected:
+            try:
+                result = self.send_request(connected, call("before", "pref_read"))
+                self.assertEqual(2, len(self.payload(result)["preferences"]))
+                for fault in ("first-db", "both-dbs"):
+                    broken = self.workspace.run(
+                        [sys.executable, "-I", "-B", "-c", interrupt, str(REPO), str(manifest), fault],
+                    )
+                    self.assertEqual(-9, broken.returncode, broken.stderr)
+                    for index, (name, arguments) in enumerate((
+                        ("pref_read", {}), ("candidate_list", {}), ("kb_map", {}),
+                        ("pref_upsert_direct", DIRECT), ("kb_write_draft", DRAFT),
+                    )):
+                        response = self.send_request(connected, call(index, name, arguments))
+                        self.payload(response, "RESTORE_IN_PROGRESS")
+                restored = self.workspace.run([self.entry, "restore", "--from", str(manifest), "--confirm"])
+                self.assertEqual(0, restored.returncode, restored.stderr)
+                result = self.send_request(connected, call("after", "pref_read"))
+                self.assertEqual([earlier["pref_id"]], [row["pref_id"] for row in self.payload(result)["preferences"]])
+                self.assertEqual(draft, self.payload(self.send_request(connected, call("replay", "kb_write_draft", DRAFT))))
+                previous = json.loads(restored.stdout)["previous_backup"]
+                for name, table, request_id in (
+                    ("draft_state.sqlite", "draft_idempotency", DRAFT["request_id"]),
+                    ("preferences.sqlite", "idempotency_keys", DIRECT["request_id"]),
+                ):
+                    query = f"SELECT request_id FROM {table} ORDER BY request_id"
+                    with closing(sqlite3.connect(self.workspace.state / name)) as database:
+                        self.assertEqual([(request_id,)], database.execute(query).fetchall())
+                    with closing(sqlite3.connect(os.path.join(os.path.dirname(previous), name))) as database:
+                        self.assertEqual(sorted([(request_id,), ("later",)]), database.execute(query).fetchall())
+            finally:
+                connected.stdin.close()
+                try:
+                    connected.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    connected.kill()
+                    connected.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -241,8 +241,17 @@ def initialize_preferences():
 def check_preferences():
     """Create a missing store and verify the existing preference schema and write access."""
     paths = resolve_runtime_paths()
-    if existing_path_mode(paths.state_root, DATABASE) is None:
-        initialize_preferences()
+    with db.state_access(paths.state_root, create=True) as descriptor:
+        exists = existing_path_mode(paths.state_root, DATABASE) is not None
+        with db.write_connection(paths.state_root, DATABASE, create=not exists, state_lock=descriptor) as connection:
+            with db.write_transaction(connection):
+                if not exists:
+                    initialize_schema(connection, view_seed=_view_seed(paths))
+                validate_database(connection)
+
+
+def validate_database(connection):
+    """Check the preference schema and integrity of an open SQLite snapshot."""
     # Generate the startup check from the same schema as a new workspace.
     objects_sql = "SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
     columns_sql = """
@@ -255,19 +264,17 @@ def check_preferences():
         required_objects = set(expected.execute(objects_sql))
         required_columns = set(expected.execute(columns_sql))
     required_tables = {name for kind, name, _ in required_objects if kind == "table"}
-    with db.write_connection(paths.state_root, DATABASE, create=False) as connection:
-        with db.write_transaction(connection):
-            if [row[0] for row in connection.execute("PRAGMA quick_check")] != ["ok"]:
-                raise sqlite3.DatabaseError("Preference database failed its integrity check")
-            if (
-                not required_objects.issubset(map(tuple, connection.execute(objects_sql)))
-                or not required_columns.issubset(map(tuple, connection.execute(columns_sql)))
-                or connection.execute(_VIEW_META_SQL, (VIEW_NAME,)).fetchone() is None
-            ):
-                raise sqlite3.DatabaseError("Preference database has an incomplete schema")
-            for row in connection.execute("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger'"):
-                if row[0].lower() in required_tables:
-                    raise sqlite3.DatabaseError("Preference database contains an unexpected trigger")
+    if [row[0] for row in connection.execute("PRAGMA quick_check")] != ["ok"]:
+        raise sqlite3.DatabaseError("Preference database failed its integrity check")
+    if (
+        not required_objects.issubset(map(tuple, connection.execute(objects_sql)))
+        or not required_columns.issubset(map(tuple, connection.execute(columns_sql)))
+        or connection.execute(_VIEW_META_SQL, (VIEW_NAME,)).fetchone() is None
+    ):
+        raise sqlite3.DatabaseError("Preference database has an incomplete schema")
+    for row in connection.execute("SELECT tbl_name FROM sqlite_master WHERE type = 'trigger'"):
+        if row[0].lower() in required_tables:
+            raise sqlite3.DatabaseError("Preference database contains an unexpected trigger")
 
 
 def _active_preferences(connection):
@@ -317,6 +324,14 @@ def _parse_timestamp(timestamp):
 
 def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_for=None):
     """Return the active global preferences from a read-only snapshot."""
+    paths = resolve_runtime_paths()
+    with db.state_access(paths.state_root, shared=True) as descriptor:
+        return read_preferences(paths, descriptor, scope=scope, render_markdown=render_markdown,
+                                include_revoked_matches_for=include_revoked_matches_for)
+
+
+def read_preferences(paths, state_lock, *, scope="GLOBAL", render_markdown=False,
+                     include_revoked_matches_for=None):
     _check_scope(scope)
     if type(render_markdown) is not bool:
         raise MemKBError("INVALID_ARGUMENT", "render_markdown must be a boolean")
@@ -333,8 +348,10 @@ def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_
             _check_text("include_revoked_matches_for item", statement)
             normalized_statements[_normalized_statement("include_revoked_matches_for item", statement)] = None
         queries.extend((_REVOKED_STATEMENTS_SQL, (scope, statement)) for statement in normalized_statements)
-    paths = resolve_runtime_paths()
-    snapshot = db.read_snapshot(paths.state_root, DATABASE, queries)
+    snapshot = (
+        db.read_snapshot(paths.state_root, DATABASE, queries, state_lock=state_lock)
+        if state_lock is not None else None
+    )
     revoked_matches = []
     if snapshot is None:
         preferences = []
@@ -345,9 +362,11 @@ def pref_read(*, scope="GLOBAL", render_markdown=False, include_revoked_matches_
         meta = _view_meta(rows)
         revoked_matches = [match for page in revoked_pages for match in page]
     try:
-        disk_sequence = _view_sequence(paths)
+        disk_sequence = _view_sequence(paths) if state_lock is not None else None
         if disk_sequence is None:
-            up_to_date = meta["last_commit_seq"] == 0 and not (paths.state_root / VIEW_PATH).exists()
+            up_to_date = meta["last_commit_seq"] == 0 and (
+                state_lock is None or not (paths.state_root / VIEW_PATH).exists()
+            )
         else:
             up_to_date = (
                 snapshot is not None
@@ -659,17 +678,21 @@ def _record_view_status(connection, sequence, warning=None):
             )
 
 
-def refresh_view(paths, snapshot):
+def refresh_view(paths, snapshot, *, state_lock=None, restoring=False):
     """Publish an already committed snapshot, returning a warning on failure."""
     try:
-        with db.write_connection(paths.state_root, DATABASE, create=False) as connection:
+        with db.write_connection(
+            paths.state_root, DATABASE, create=False, state_lock=state_lock, allow_restore=restoring,
+        ) as connection:
             try:
                 directory = resolve_child_path(paths.state_root, "views")
                 if directory != paths.state_root / "views":
                     raise MemKBError("PATH_BOUNDARY_VIOLATION", "Expected a real views directory")
                 directory.mkdir(exist_ok=True)
                 disk_sequence = _view_sequence(paths)
-                if disk_sequence is None or disk_sequence < snapshot.sequence:
+                if restoring and (disk_sequence or 0) > snapshot.sequence:
+                    raise MemKBError("RESTORE_FAILED", "The view advanced past the restore sequence")
+                if restoring or disk_sequence is None or disk_sequence < snapshot.sequence:
                     header = f"<!-- memkb commit sequence: {snapshot.sequence} -->\n"
                     atomic_replace_text(paths.state_root, VIEW_PATH, header + snapshot.markdown)
                 _record_view_status(connection, max(snapshot.sequence, disk_sequence or 0))
@@ -685,8 +708,15 @@ def refresh_view(paths, snapshot):
 
 def _write_request(request_id, operation, payload, apply, *, publishes_view=None, replay_code=None):
     paths = resolve_runtime_paths()
+    with db.state_access(paths.state_root, create=True) as descriptor:
+        return _locked_write_request(
+            paths, descriptor, request_id, operation, payload, apply, publishes_view, replay_code,
+        )
+
+
+def _locked_write_request(paths, descriptor, request_id, operation, payload, apply, publishes_view, replay_code):
     snapshot = None
-    with db.write_connection(paths.state_root, DATABASE) as connection:
+    with db.write_connection(paths.state_root, DATABASE, state_lock=descriptor) as connection:
         seed = _view_seed(paths)
         with db.write_transaction(connection):
             initialize_schema(connection, view_seed=seed)
@@ -700,7 +730,7 @@ def _write_request(request_id, operation, payload, apply, *, publishes_view=None
     if replayed and replay_code is not None:
         response["code"] = replay_code
     if snapshot is not None:
-        warning = refresh_view(paths, snapshot)
+        warning = refresh_view(paths, snapshot, state_lock=descriptor)
         if warning is not None:
             response["view_sync_warning"] = warning
     return response

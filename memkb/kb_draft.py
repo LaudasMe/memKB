@@ -101,8 +101,8 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _workspace(paths, *, state_fd=None):
-    current = resolve_runtime_paths(state_lock=state_fd)
+def _workspace(paths, *, state_fd=None, allow_restore=False):
+    current = resolve_runtime_paths(state_lock=state_fd, allow_restore=allow_restore)
     if paths is not None and current != paths:
         raise MemKBError("CONFIG_CONFLICT", "Workspace changed during draft access")
     if current.config is None:
@@ -122,7 +122,7 @@ def _private_file(root, name):
 
 
 @contextmanager
-def _draft_lock(paths):
+def _draft_lock(paths, *, allow_restore=False):
     root = paths.state_root
     with ExitStack() as stack:
         directory = os.open(root, _DIRECTORY_FLAGS)
@@ -143,7 +143,7 @@ def _draft_lock(paths):
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         if not os.path.samestat(info, os.stat(DRAFT_LOCK, dir_fd=directory, follow_symlinks=False)):
             raise MemKBError("PATH_BOUNDARY_VIOLATION", "Draft lock changed while acquiring it")
-        _workspace(paths, state_fd=directory)
+        _workspace(paths, state_fd=directory, allow_restore=allow_restore)
         yield directory
 
 
@@ -155,8 +155,7 @@ def _check_database(paths):
 
 
 def _request(paths, request_id):
-    if not _check_database(paths):
-        return None
+    _check_database(paths)
     try:
         result = db.read_snapshot(
             paths.state_root, DRAFT_DATABASE,
@@ -485,8 +484,7 @@ def kb_write_draft(
 
     paths = _workspace(paths)
     try:
-        database_exists = _check_database(paths)
-        if not database_exists:
+        if not _check_database(paths):
             _validate_sources(payload)
         # Draft lock first, then index lock only during sync. No state directory
         # lock or SQLite write transaction spans a scan or Vault file write.
@@ -499,8 +497,7 @@ def kb_write_draft(
                     return json.loads(row["response_json"])
                 if row["write_state"] != "PENDING_WRITE" or not _NOTE_ID.fullmatch(row["note_id"]):
                     raise MemKBError("KB_DEGRADED", "The draft request cannot be recovered")
-            if database_exists:
-                _validate_sources(payload)
+            _validate_sources(payload)
             return _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row)
     except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError) as error:
         raise MemKBError("KB_DEGRADED", "Draft request state is unavailable") from error

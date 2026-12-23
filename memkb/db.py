@@ -5,12 +5,14 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from contextlib import closing, contextmanager, suppress
+import time
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from .runtime import MemKBError, lock_directory, resolve_child_path, resolve_runtime_paths
 
 BUSY_TIMEOUT_MS = 5000
+_SQLITE_BUSY_OR_LOCKED = (5, 6)  # SQLite result codes available before Python 3.11
 
 # SQLite's exclusive locking mode keeps the WAL index in memory. The child
 # exits without closing SQLite, which would checkpoint and change live files.
@@ -123,13 +125,24 @@ def _configure(connection):
 
 
 @contextmanager
-def write_connection(root: Path, name: str, *, create: bool = True):
-    """Hold the workspace lock for the connection lifetime, including WAL cleanup."""
+def state_access(root: Path, *, shared=False, create=False):
+    """Lock one operation, even when its databases have not been initialized."""
+    if create:
+        root.mkdir(parents=True, exist_ok=True)
+    with lock_directory(root, shared=shared) if root.exists() else nullcontext() as descriptor:
+        resolve_runtime_paths(state_lock=descriptor)
+        yield descriptor
+
+
+@contextmanager
+def write_connection(root: Path, name: str, *, create=True, state_lock=None, allow_restore=False):
+    """Hold or borrow the workspace lock throughout SQLite and WAL cleanup."""
     _database_files(root, name)
     if create:
         root.mkdir(parents=True, exist_ok=True)
-    with lock_directory(root) as descriptor:
-        resolve_runtime_paths(state_lock=descriptor)
+    lock = lock_directory(root) if state_lock is None else nullcontext(state_lock)
+    with lock as descriptor:
+        resolve_runtime_paths(state_lock=descriptor, allow_restore=allow_restore)
         _database_files(root, name)
         with closing(_connect(root / name, "mode=rwc" if create else "mode=rw")) as connection:
             _configure(connection)
@@ -138,12 +151,13 @@ def write_connection(root: Path, name: str, *, create: bool = True):
             yield connection
 
 
-def read_snapshot(root: Path, name: str, queries):
-    """Execute a bundle of internal SELECTs in a single disk-write-free SQLite transaction."""
-    if _database_files(root, name)[""] is None:
-        return None
-    with lock_directory(root, shared=True) as descriptor:
-        resolve_runtime_paths(state_lock=descriptor)
+def read_snapshot(root: Path, name: str, queries, *, state_lock=None, allow_restore=False):
+    """Execute internal SELECTs in a disk-write-free SQLite transaction."""
+    lock = state_access(root, shared=True) if state_lock is None else nullcontext(state_lock)
+    with lock as descriptor:
+        if descriptor is None:
+            return None
+        resolve_runtime_paths(state_lock=descriptor, allow_restore=allow_restore)
         files = _database_files(root, name)
         if files[""] is None:
             return None
@@ -157,6 +171,7 @@ def read_snapshot(root: Path, name: str, queries):
             text=True,
             timeout=BUSY_TIMEOUT_MS / 1000 + 5,
             check=True,
+            pass_fds=(descriptor,),
         )
     result = json.loads(completed.stdout)
     if "error_type" in result:
@@ -177,3 +192,31 @@ def write_transaction(connection: sqlite3.Connection):
             with suppress(sqlite3.Error):
                 connection.rollback()
         raise
+
+
+def online_backup(root, name, destination, initialize):
+    """Write one standalone SQLite snapshot and report whether it came from a live file."""
+    files = _database_files(root, name)
+    for suffix, info in files.items():
+        if info is not None and info.st_nlink != 1:
+            raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a private database file: {root / (name + suffix)}")
+    exists = files[""] is not None
+    with closing(_connect(destination, "mode=rwc")) as target:
+        _configure(target)
+        if exists:
+            with closing(_connect(root / name, "mode=ro")) as source:
+                _configure(source)
+                deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+
+                def progress(status, _remaining, _total):
+                    if status in _SQLITE_BUSY_OR_LOCKED and time.monotonic() >= deadline:
+                        raise sqlite3.OperationalError("Timed out waiting for SQLite backup")
+
+                source.backup(target, pages=128, progress=progress, sleep=0.05)
+        else:
+            with write_transaction(target):
+                initialize(target)
+        if target.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+            raise sqlite3.OperationalError("Could not make a standalone SQLite snapshot")
+    destination.chmod(0o600)
+    return exists

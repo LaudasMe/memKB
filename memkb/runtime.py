@@ -18,6 +18,7 @@ from . import SCHEMA_VERSION
 
 PathLike = Union[str, Path]
 TEMPLATE_VERSION = "1.0.0"
+RESTORE_MARKER = ".restore-in-progress.json"
 
 
 class MemKBError(Exception):
@@ -77,6 +78,11 @@ def _same_path(first: Path, second: Path) -> bool:
 
 def _contains(root: Path, target: Path) -> bool:
     return any(_same_path(root, parent) for parent in target.parents)
+
+
+def paths_overlap(first: Path, second: Path) -> bool:
+    """Detect identical or nested physical paths, including volume spelling aliases."""
+    return _same_path(first, second) or _contains(first, second) or _contains(second, first)
 
 
 def resolve_child_path(root: Path, target: PathLike) -> Path:
@@ -163,13 +169,23 @@ def _load_config(state_root: Path) -> Optional[WorkspaceConfig]:
         raise MemKBError("INVALID_CONFIG", f"Cannot use {path}: {error}") from error
 
 
-def resolve_runtime_paths(*, state_lock: Optional[int] = None) -> RuntimePaths:
+def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bool = False) -> RuntimePaths:
     """Read configuration and resolve the two roots without creating files."""
     state = os.environ.get("MEMKB_ROOT") or "~/.memkb"
     state_root = _real_path(Path(state))
     if state_lock is not None:
         verify_directory_lock(state_root, state_lock)
     check_directory(state_root)
+    if not allow_restore:
+        try:
+            (state_root / RESTORE_MARKER).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise MemKBError(
+                "RESTORE_IN_PROGRESS",
+                "A workspace restore is incomplete. Retry restore with the original manifest and --confirm.",
+            )
     config = _load_config(state_root)
 
     env_vault = os.environ.get("MEMKB_VAULT")
@@ -180,11 +196,7 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None) -> RuntimePaths:
         raise MemKBError(
             "CONFIG_CONFLICT", f"State is already bound to {bound_vault}; requested {vault_root}"
         )
-    if (
-        _same_path(state_root, vault_root)
-        or _contains(state_root, vault_root)
-        or _contains(vault_root, state_root)
-    ):
+    if paths_overlap(state_root, vault_root):
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION", f"State and Vault roots overlap: {state_root}, {vault_root}"
         )

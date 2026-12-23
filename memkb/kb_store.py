@@ -666,7 +666,7 @@ def reindex(*, paths: Optional[RuntimePaths] = None) -> dict:
         raise _degraded(error) from error
 
 
-def diagnose_index(paths: Optional[RuntimePaths] = None) -> dict:
+def diagnose_index(paths: Optional[RuntimePaths] = None, *, state_lock=None) -> dict:
     """Inspect the index and its binding without initializing or updating state."""
     try:
         paths = _index_paths(paths)
@@ -681,6 +681,7 @@ def diagnose_index(paths: Optional[RuntimePaths] = None) -> dict:
                 (_INDEX_MISMATCH, ()),
                 ("SELECT rowid FROM kb_fts WHERE kb_fts MATCH 'memkb' LIMIT 1", ()),
             ),
+            state_lock=state_lock,
         )
         if report is None:
             return {"status": "missing"}

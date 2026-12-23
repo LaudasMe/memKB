@@ -6,7 +6,7 @@ import sys
 from contextlib import nullcontext
 from typing import Optional, Sequence
 
-from . import contracts, ops
+from . import contracts, kb_store, ops
 from .runtime import MemKBError
 
 _MAX_ARGUMENT_BYTES = 4 * 1024 * 1024
@@ -74,6 +74,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     install.add_argument("--dry-run", action="store_true", help="preview files without writing")
     install.add_argument("--upgrade-templates", action="store_true", help="upgrade backed-up original assets")
     commands.add_parser("mcp", help="serve the MCP stdio interface")
+    backup = commands.add_parser("backup", help="save online snapshots of the two persistent databases")
+    backup.add_argument("--out", required=True, metavar="DIR")
+    restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops._RESTORE_WARNING}")
+    restore.add_argument("--from", dest="source", required=True, metavar="FILE")
+    restore.add_argument("--confirm", action="store_true")
+    commands.add_parser("reindex", help="rebuild the derived knowledge index from the Vault")
+    commands.add_parser("vault-snapshot", help="explicitly commit the current Vault to its local Git repository")
     _add_business_commands(commands)
     arguments = vars(parser.parse_args(argv))
     command = arguments.pop("command")
@@ -103,6 +110,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not arguments["dry_run"]:
                 print(ops.print_config())
                 print(json.dumps(ops.doctor(), indent=2, ensure_ascii=False))
+        elif command in ("backup", "restore", "reindex", "vault-snapshot"):
+            operation = {
+                "backup": ops.backup, "restore": ops.restore, "reindex": kb_store.reindex,
+                "vault-snapshot": ops.vault_snapshot,
+            }[command]
+            if command == "restore" and arguments["confirm"]:
+                print(ops._RESTORE_WARNING, file=sys.stderr)
+            print(json.dumps(operation(**arguments), ensure_ascii=False))
         else:
             tool = arguments.pop("tool")
             source = arguments.pop("arguments_json", None)
