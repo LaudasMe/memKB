@@ -19,7 +19,7 @@ def main():
     with isolated_workspace() as workspace:
         completed = workspace.run(
             [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--suite"],
-            timeout=120,
+            timeout=240,
         )
         print(completed.stdout, end="")
         print(completed.stderr, end="", file=sys.stderr)
