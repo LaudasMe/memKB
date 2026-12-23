@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from . import db, kb_draft, kb_store, pref_store
+from . import db, kb_draft, kb_resources, kb_store, pref_store
 from .kb_parser import (
     ASSETS_ROOT,
     FORMAL_DIRECTORIES,
@@ -959,7 +959,7 @@ def _check_vault_templates(paths: RuntimePaths) -> dict:
     for doc_type in FORMAL_DIRECTORIES.values():
         rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"
         try:
-            rel_path, expected = kb_draft.load_template_sections(paths, doc_type)
+            rel_path, expected = kb_resources.load_template_sections(paths, doc_type)
             items.append({
                 "doc_type": doc_type,
                 "template_rel_path": rel_path,
@@ -998,7 +998,7 @@ def _check_kit_assets(paths: RuntimePaths) -> dict:
     historical_parent_inodes = set()
 
     vault_root = paths.vault_root
-    assets_real, kits_real, assets_ok = kb_store._resolve_assets_root(vault_root)
+    assets_real, kits_real, assets_ok = kb_resources.resolve_assets_root(vault_root)
 
     def _on_walk_error(error: OSError, *, fallback: str) -> None:
         nonlocal orphan_scan_incomplete
@@ -1115,7 +1115,7 @@ def _check_kit_assets(paths: RuntimePaths) -> dict:
                     if "INVALID_TEMPLATE_FILES" in note.anomalies:
                         orphan_scan_incomplete = True
 
-                inspection = kb_store.inspect_kit_assets(paths, note.template_files, list_entries=False)
+                inspection = kb_resources.inspect_kit_assets(paths, note.template_files, list_entries=False)
                 is_historical = note.effective_status == "deprecated"
                 for allowed in inspection["template_files"]:
                     normalized = allowed.rstrip("/")
@@ -1264,7 +1264,7 @@ def _check_kit_assets(paths: RuntimePaths) -> dict:
                     try:
                         non_ignored = [
                             name for name in os.listdir(full_dir)
-                            if name not in kb_store._IGNORED_ASSET_ENTRIES
+                            if name not in kb_resources.IGNORED_ASSET_ENTRIES
                         ]
                     except OSError:
                         orphan_scan_incomplete = True
@@ -1274,7 +1274,7 @@ def _check_kit_assets(paths: RuntimePaths) -> dict:
                         orphan_assets.append(rel_item)
                         dirnames.remove(dirname)
                 for filename in filenames:
-                    if filename in kb_store._IGNORED_ASSET_ENTRIES:
+                    if filename in kb_resources.IGNORED_ASSET_ENTRIES:
                         continue
                     full_file = dirpath_obj / filename
                     rel_item = f"{KIT_ASSETS_DIR}/{(rel_dir_base / filename).as_posix()}"

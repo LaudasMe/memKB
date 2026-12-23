@@ -31,19 +31,17 @@ ALLOWED_DEPENDENCIES = {
     "cli": {"contracts", "kb_store", "mcp_server", "ops", "runtime"},
     "contracts": {"runtime", "pref_store", "kb_store", "kb_draft"},
     "db": {"runtime"},
-    "kb_draft": {"db", "kb_parser", "kb_store", "runtime"},
+    "kb_draft": {"db", "kb_parser", "kb_resources", "kb_store", "runtime"},
     "kb_parser": set(),
-    "kb_store": {"db", "kb_parser", "runtime"},
+    "kb_resources": {"kb_parser", "runtime"},
+    "kb_store": {"db", "kb_parser", "kb_resources", "runtime"},
     "mcp_server": {"contracts", "pref_store", "runtime"},
-    "ops": {"db", "kb_draft", "kb_parser", "kb_store", "pref_store", "runtime"},
+    "ops": {"db", "kb_draft", "kb_parser", "kb_resources", "kb_store", "pref_store", "runtime"},
     "pref_store": {"db", "runtime"},
     "runtime": set(),
 }
-# Baseline allowlist of cross-module private accesses to drain to empty.
-KNOWN_PRIVATE_ACCESSES = {
-    ("ops", "kb_store._IGNORED_ASSET_ENTRIES"),
-    ("ops", "kb_store._resolve_assets_root"),
-}
+# Production code now has zero cross-module private accesses.
+KNOWN_PRIVATE_ACCESSES = set()
 EXPECTED_CLI_COMMANDS = {
     "init", "print-config", "doctor", "install", "mcp",
     "backup", "restore", "purge-pref", "reindex", "vault-snapshot",

@@ -17,22 +17,16 @@ from typing import Optional
 from unicodedata import normalize
 from uuid import uuid4
 
-from . import db, kb_store
+from . import db, kb_resources, kb_store
 from .kb_parser import (
     FORMAL_DIRECTORIES,
     INBOX,
-    TEMPLATES_DIR,
-    extract_template_h2_sections,
-    parse_frontmatter,
     validate_body_against_template,
     validate_kit_asset_rel_path,
 )
 from .runtime import (
     MemKBError,
     RuntimePaths,
-    contains_path,
-    real_path,
-    same_path,
     resolve_child_path,
     resolve_runtime_paths,
     resolve_vault_path,
@@ -200,145 +194,10 @@ def validate_snapshot(connection: sqlite3.Connection) -> None:
             raise db.InvalidSnapshot(f"Invalid draft request row: {request!r}") from error
 
 
-def load_template_sections(paths: RuntimePaths, doc_type: str):
-    """Safely read _templates/<doc_type>.md and extract required H2 headings (shared with doctor)."""
-    template_rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"
-    try:
-        templates_real = resolve_vault_path(paths, TEMPLATES_DIR)
-        template_real = resolve_vault_path(paths, template_rel_path)
-    except MemKBError as error:
-        raise MemKBError(
-            "PATH_BOUNDARY_VIOLATION",
-            f"Template path escapes the Vault boundary: {template_rel_path}",
-            template_rel_path=template_rel_path,
-        ) from error
-    if same_path(templates_real, template_real) or not contains_path(templates_real, template_real):
-        raise MemKBError(
-            "PATH_BOUNDARY_VIOLATION",
-            f"Template path must stay inside {TEMPLATES_DIR}/: {template_rel_path}",
-            template_rel_path=template_rel_path,
-        )
-
-    vault_real = real_path(paths.vault_root)
-    with ExitStack() as stack:
-        try:
-            vault_fd = os.open(vault_real, _DIRECTORY_FLAGS)
-            stack.callback(os.close, vault_fd)
-        except OSError as error:
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Cannot open Vault root for template check: {template_rel_path}",
-                template_rel_path=template_rel_path,
-                reason="vault_unreadable",
-            ) from error
-        try:
-            templates_fd = os.open(TEMPLATES_DIR, _DIRECTORY_FLAGS, dir_fd=vault_fd)
-            stack.callback(os.close, templates_fd)
-        except FileNotFoundError as error:
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template directory is missing: {TEMPLATES_DIR}/",
-                template_rel_path=template_rel_path,
-                reason="template_missing",
-            ) from error
-        except OSError as error:
-            if error.errno == errno.ELOOP:
-                raise MemKBError(
-                    "PATH_BOUNDARY_VIOLATION",
-                    f"Template directory must not be a symbolic link: {TEMPLATES_DIR}/",
-                    template_rel_path=template_rel_path,
-                ) from error
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template directory is unreadable: {TEMPLATES_DIR}/",
-                template_rel_path=template_rel_path,
-                reason="template_unreadable",
-            ) from error
-        try:
-            descriptor = os.open(
-                f"{doc_type}.md",
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=templates_fd,
-            )
-            stack.callback(os.close, descriptor)
-        except FileNotFoundError as error:
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template file is missing: {template_rel_path}",
-                template_rel_path=template_rel_path,
-                reason="template_missing",
-            ) from error
-        except OSError as error:
-            if error.errno == errno.ELOOP:
-                raise MemKBError(
-                    "PATH_BOUNDARY_VIOLATION",
-                    f"Template file must not be a symbolic link: {template_rel_path}",
-                    template_rel_path=template_rel_path,
-                ) from error
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template file is unreadable: {template_rel_path}",
-                template_rel_path=template_rel_path,
-                reason="template_unreadable",
-            ) from error
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template must be a regular file: {template_rel_path}",
-                template_rel_path=template_rel_path,
-                reason="template_not_regular_file",
-            )
-        try:
-            with open(descriptor, "rb", closefd=False) as stream:
-                raw = stream.read()
-        except OSError as error:
-            raise MemKBError(
-                "VAULT_UNAVAILABLE",
-                f"Template file is unreadable: {template_rel_path}",
-                template_rel_path=template_rel_path,
-                reason="template_unreadable",
-            ) from error
-
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise MemKBError(
-            "VAULT_UNAVAILABLE",
-            f"Template is not valid UTF-8: {template_rel_path}",
-            template_rel_path=template_rel_path,
-            reason="template_invalid_utf8",
-        ) from error
-
-    parsed = parse_frontmatter(text)
-    if parsed.parse_error:
-        raise MemKBError(
-            "VAULT_UNAVAILABLE",
-            f"Template Frontmatter is invalid: {template_rel_path}",
-            template_rel_path=template_rel_path,
-            reason="template_frontmatter_invalid",
-        )
-    expected, duplicates = extract_template_h2_sections(parsed.body)
-    if duplicates:
-        raise MemKBError(
-            "VAULT_UNAVAILABLE",
-            f"Template defines duplicate required H2 sections: {template_rel_path}",
-            template_rel_path=template_rel_path,
-            reason="duplicate_template_sections",
-            duplicate_template_sections=list(duplicates),
-        )
-    if not expected:
-        raise MemKBError(
-            "VAULT_UNAVAILABLE",
-            f"Template has no valid H2 sections: {template_rel_path}",
-            template_rel_path=template_rel_path,
-            reason="template_has_no_h2_sections",
-        )
-    return template_rel_path, expected
 
 
 def _validate_body_against_vault_template(paths: RuntimePaths, payload: dict, *, pending_unwritten: bool = False):
-    template_rel_path, expected = load_template_sections(paths, payload["doc_type"])
+    template_rel_path, expected = kb_resources.load_template_sections(paths, payload["doc_type"])
     check = validate_body_against_template(payload["body_md"], expected)
     if not check["ok"]:
         details = {
@@ -358,7 +217,7 @@ def _validate_body_against_vault_template(paths: RuntimePaths, payload: dict, *,
 def _validate_kit_assets_for_draft(paths: RuntimePaths, payload: dict) -> list:
     if payload["doc_type"] != "kit":
         return []
-    inspection = kb_store.inspect_kit_assets(paths, tuple(payload["template_files"]), list_entries=False)
+    inspection = kb_resources.inspect_kit_assets(paths, tuple(payload["template_files"]), list_entries=False)
     if inspection["blocked_asset_count"] > 0:
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION",
