@@ -101,7 +101,8 @@ def _regular_file(root, path):
     return info
 
 
-def _database_files(root, name):
+def database_files(root, name):
+    """Inspect main, -wal, -shm and -journal regular files without banning hardlinks globally."""
     path = root / name
     return {
         suffix: _regular_file(root, path.with_name(path.name + suffix))
@@ -137,13 +138,13 @@ def state_access(root: Path, *, shared=False, create=False):
 @contextmanager
 def write_connection(root: Path, name: str, *, create=True, state_lock=None, allow_restore=False):
     """Hold or borrow the workspace lock throughout SQLite and WAL cleanup."""
-    _database_files(root, name)
+    database_files(root, name)
     if create:
         root.mkdir(parents=True, exist_ok=True)
     lock = lock_directory(root) if state_lock is None else nullcontext(state_lock)
     with lock as descriptor:
         resolve_runtime_paths(state_lock=descriptor, allow_restore=allow_restore)
-        _database_files(root, name)
+        database_files(root, name)
         with closing(_connect(root / name, "mode=rwc" if create else "mode=rw")) as connection:
             _configure(connection)
             if connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
@@ -158,7 +159,7 @@ def read_snapshot(root: Path, name: str, queries, *, state_lock=None, allow_rest
         if descriptor is None:
             return None
         resolve_runtime_paths(state_lock=descriptor, allow_restore=allow_restore)
-        files = _database_files(root, name)
+        files = database_files(root, name)
         if files[""] is None:
             return None
         journal = files["-journal"]
@@ -196,7 +197,7 @@ def write_transaction(connection: sqlite3.Connection):
 
 def online_backup(root, name, destination, initialize):
     """Write one standalone SQLite snapshot and report whether it came from a live file."""
-    files = _database_files(root, name)
+    files = database_files(root, name)
     for suffix, info in files.items():
         if info is not None and info.st_nlink != 1:
             raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a private database file: {root / (name + suffix)}")

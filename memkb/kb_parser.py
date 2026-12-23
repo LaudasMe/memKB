@@ -747,7 +747,7 @@ def validate_kit_asset_rel_path(raw: object) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _file_extension(raw_path: str) -> Optional[str]:
+def file_extension(raw_path: str) -> Optional[str]:
     name = raw_path.rstrip("/").rsplit("/", 1)[-1]
     if not name or name.startswith(".") or "." not in name:
         return None
@@ -765,7 +765,7 @@ def infer_file_format(raw_paths: Iterable[str], existing_is_dir: Optional[Dict[s
         return "bundle"
     extensions = set()
     for path in paths:
-        ext = _file_extension(path)
+        ext = file_extension(path)
         if ext:
             extensions.add(ext)
     if len(extensions) >= 2:

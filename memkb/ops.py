@@ -869,7 +869,7 @@ def _check_database(paths: RuntimePaths, name: str, tables: tuple, state_lock) -
         raise sqlite3.DatabaseError(f"Database integrity or schema check failed: {name}")
     if columns:
         with closing(sqlite3.connect(":memory:")) as schema:
-            schema.execute(kb_draft._SCHEMA)
+            kb_draft.initialize_schema(schema)
             expected = set(schema.execute(_DRAFT_COLUMNS))
         if not expected.issubset(tuple(row.values()) for row in columns[0]):
             raise sqlite3.DatabaseError(f"Database schema check failed: {name}")
@@ -1432,8 +1432,8 @@ def doctor(*, dsh_config=None) -> dict:
 
 _MANIFEST = "manifest.json"
 _DATABASES = (pref_store.DATABASE, kb_draft.DRAFT_DATABASE)
-_RESTORE_WARNING = "Restoring an older snapshot may roll back recent revocations and request receipts."
-_PURGE_BACKUP_WARNING = "Existing backups may still contain this preference and its related data."
+RESTORE_WARNING = "Restoring an older snapshot may roll back recent revocations and request receipts."
+PURGE_BACKUP_WARNING = "Existing backups may still contain this preference and its related data."
 _PURGE_STEPS = ("view", "vacuum", "wal")
 _STALE_VIEW_TEMPORARY = re.compile(r"\.USER\.md\.[0-9]+\.[0-9a-f]{32}\.tmp")
 
@@ -1563,7 +1563,7 @@ def _transfer(directory_fd, name, destination_fd=None, *, destination_name=None)
 
 
 def _initialize_draft(connection):
-    connection.execute(kb_draft._SCHEMA)
+    kb_draft.initialize_schema(connection)
 
 
 class _InvalidSnapshot(sqlite3.DatabaseError):
@@ -1703,7 +1703,7 @@ def _backup_destination(directory):
 def _preserve_database_files(root, name, output_fd, *, prefix):
     originals = {}
     with _directory_fd(root) as source:
-        for suffix, info in db._database_files(root, name).items():
+        for suffix, info in db.database_files(root, name).items():
             if info is None:
                 continue
             filename = f"{prefix}-{name}{suffix}"
@@ -1801,7 +1801,7 @@ def _write_backup(paths, directory, *, rescue=False):
 def backup(*, out):
     paths = _bound_workspace()
     try:
-        with kb_draft._draft_lock(paths), lock_directory(paths.state_root) as descriptor:
+        with kb_draft.draft_lock(paths), lock_directory(paths.state_root) as descriptor:
             paths = resolve_runtime_paths(state_lock=descriptor)
             package, _ = _write_backup(paths, _backup_path(paths, out))
             return package
@@ -1941,7 +1941,7 @@ def _resume_restore(paths, state, source, requested):
 def _replace_live_database(root, staging, name):
     # WAL and rollback journals from the previous inode must never be used
     # with the snapshot. The recovery marker remains visible across every step.
-    files = db._database_files(root, name)
+    files = db.database_files(root, name)
     with _directory_fd(root) as root_fd, _directory_fd(staging) as staging_fd:
         temporary = f".publish-{uuid4().hex}"
         try:
@@ -1978,11 +1978,11 @@ def _publish_restored_view(paths, sequence, descriptor):
 
 def restore(*, source, confirm):
     if confirm is not True:
-        raise MemKBError("CONFIRMATION_REQUIRED", f"{_RESTORE_WARNING} Rerun with --confirm to continue.")
+        raise MemKBError("CONFIRMATION_REQUIRED", f"{RESTORE_WARNING} Rerun with --confirm to continue.")
     paths = _bound_workspace(restoring=True)
     root = paths.state_root
     try:
-        with kb_draft._draft_lock(paths, allow_restore=True), lock_directory(root) as descriptor:
+        with kb_draft.draft_lock(paths, allow_restore=True), lock_directory(root) as descriptor:
             paths = resolve_runtime_paths(state_lock=descriptor, allow_restore=True)
             requested = _absolute_backup_path(source)
             source_path = _backup_path(paths, requested)
@@ -2050,7 +2050,7 @@ def _maintain_preference_purge(paths, state_lock, progress):
         "deleted": True,
         "affected": {"preferences": 1, **{name: progress[name] for name in ("history", "candidates", "receipts")}},
         "pending_steps": pending,
-        "backup_warning": _PURGE_BACKUP_WARNING,
+        "backup_warning": PURGE_BACKUP_WARNING,
     }
 
 
@@ -2073,7 +2073,7 @@ def purge_pref(*, pref_id, confirm):
                     "Any previous committed deletion remains in effect. Retry with the same confirmation after the lock clears.",
                 ) from error
             if progress is None:
-                return {"status": "not_found", "deleted": False, "backup_warning": _PURGE_BACKUP_WARNING}
+                return {"status": "not_found", "deleted": False, "backup_warning": PURGE_BACKUP_WARNING}
             return _maintain_preference_purge(paths, state_lock, progress)
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, RecursionError) as error:
         raise MemKBError("PURGE_FAILED", "Could not process the preference purge. Retry with the same confirmation.") from error

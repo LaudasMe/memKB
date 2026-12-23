@@ -30,9 +30,9 @@ from .kb_parser import (
 from .runtime import (
     MemKBError,
     RuntimePaths,
-    _contains,
-    _real_path,
-    _same_path,
+    contains_path,
+    real_path,
+    same_path,
     resolve_child_path,
     resolve_runtime_paths,
     resolve_vault_path,
@@ -134,6 +134,11 @@ def _validate_shape(request_id, payload):
             _require_text("template_version", payload["template_version"])
 
 
+def initialize_schema(connection):
+    """Create the draft schema using the caller's connection."""
+    connection.execute(_SCHEMA)
+
+
 def load_template_sections(paths: RuntimePaths, doc_type: str):
     """Safely read _templates/<doc_type>.md and extract required H2 headings (shared with doctor)."""
     template_rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"
@@ -146,14 +151,14 @@ def load_template_sections(paths: RuntimePaths, doc_type: str):
             f"Template path escapes the Vault boundary: {template_rel_path}",
             template_rel_path=template_rel_path,
         ) from error
-    if _same_path(templates_real, template_real) or not _contains(templates_real, template_real):
+    if same_path(templates_real, template_real) or not contains_path(templates_real, template_real):
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION",
             f"Template path must stay inside {TEMPLATES_DIR}/: {template_rel_path}",
             template_rel_path=template_rel_path,
         )
 
-    vault_real = _real_path(paths.vault_root)
+    vault_real = real_path(paths.vault_root)
     with ExitStack() as stack:
         try:
             vault_fd = os.open(vault_real, _DIRECTORY_FLAGS)
@@ -339,7 +344,8 @@ def _private_file(root, name):
 
 
 @contextmanager
-def _draft_lock(paths, *, allow_restore=False):
+def draft_lock(paths, *, allow_restore=False):
+    """Acquire the exclusive draft lock and yield the verified state directory fd."""
     root = paths.state_root
     with ExitStack() as stack:
         directory = os.open(root, _DIRECTORY_FLAGS)
@@ -395,7 +401,7 @@ def _reserve(paths, request_id, payload_hash, timestamp, rel_path, snapshot):
     _check_database(paths)
     with db.write_connection(paths.state_root, DRAFT_DATABASE) as connection:
         with db.write_transaction(connection):
-            connection.execute(_SCHEMA)
+            initialize_schema(connection)
             while True:
                 note_id = f"kb-{timestamp[:10].replace('-', '')}-{uuid4().hex[:6]}"
                 if note_id not in vault_ids and connection.execute(
@@ -737,7 +743,7 @@ def kb_write_draft(
             _validate_kit_assets_for_draft(paths, payload)
         # Draft lock first, then index lock only during sync. No state directory
         # lock or SQLite write transaction spans a scan or Vault file write.
-        with _draft_lock(paths) as state_fd:
+        with draft_lock(paths) as state_fd:
             row = _request(paths, request_id)
             if row is not None:
                 if row["payload_hash"] != payload_hash:

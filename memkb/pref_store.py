@@ -733,7 +733,7 @@ def _delete_preference_records(connection, preference, digest, disk_sequence):
 
 
 def _purge_database_files(root):
-    files = db._database_files(root, DATABASE)
+    files = db.database_files(root, DATABASE)
     if any(info is not None and info.st_nlink != 1 for info in files.values()):
         raise MemKBError("PATH_BOUNDARY_VIOLATION", "Preference purge requires private SQLite files")
     return files

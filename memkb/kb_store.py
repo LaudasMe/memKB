@@ -25,7 +25,7 @@ from .kb_parser import (
     KNOWLEDGE_DIRECTORIES,
     Frontmatter,
     Note,
-    _file_extension,
+    file_extension,
     classify_note,
     infer_file_format,
     inspect_relationships,
@@ -37,9 +37,9 @@ from .kb_parser import (
 from .runtime import (
     MemKBError,
     RuntimePaths,
-    _contains,
-    _real_path,
-    _same_path,
+    contains_path,
+    real_path,
+    same_path,
     lock_directory,
     resolve_child_path,
     resolve_runtime_paths,
@@ -790,11 +790,11 @@ def _successors(notes):
 
 
 def _is_within_or_same(root: Path, candidate: Path) -> bool:
-    return _same_path(root, candidate) or _contains(root, candidate)
+    return same_path(root, candidate) or contains_path(root, candidate)
 
 
 def _is_strictly_within(root: Path, candidate: Path) -> bool:
-    return not _same_path(root, candidate) and _contains(root, candidate)
+    return not same_path(root, candidate) and contains_path(root, candidate)
 
 
 _KIT_ENTRY_LIMIT = 30
@@ -803,7 +803,7 @@ _IGNORED_ASSET_ENTRIES = frozenset((".gitkeep", ".DS_Store"))
 
 def _resolve_assets_root(vault_root: Path) -> Tuple[Path, Optional[Path], bool]:
     """Return (assets_real, kits_real_or_none, ok) without exposing escaped targets."""
-    vault_real = _real_path(vault_root)
+    vault_real = real_path(vault_root)
     assets_candidate = vault_real / ASSETS_ROOT
     if os.path.lexists(assets_candidate):
         try:
@@ -839,7 +839,7 @@ def _check_asset_disk_path(
             resolved = Path(os.path.realpath(target))
             if not _is_strictly_within(assets_real, resolved):
                 return None
-            if kits_real is not None and _same_path(resolved, kits_real):
+            if kits_real is not None and same_path(resolved, kits_real):
                 return None
             return resolved
 
@@ -847,11 +847,11 @@ def _check_asset_disk_path(
         ancestor = target.parent
         missing_parts = [target.name]
         while not os.path.lexists(ancestor):
-            if _same_path(ancestor, vault_real) or ancestor == ancestor.parent:
+            if same_path(ancestor, vault_real) or ancestor == ancestor.parent:
                 break
             missing_parts.append(ancestor.name)
             ancestor = ancestor.parent
-        if _same_path(ancestor, vault_real) and not os.path.lexists(assets_candidate):
+        if same_path(ancestor, vault_real) and not os.path.lexists(assets_candidate):
             return assets_real / rel_inside_assets
         ancestor_real = Path(os.path.realpath(ancestor))
         if not _is_within_or_same(assets_real, ancestor_real):
@@ -859,7 +859,7 @@ def _check_asset_disk_path(
         resolved = ancestor_real.joinpath(*reversed(missing_parts))
         if not _is_strictly_within(assets_real, resolved):
             return None
-        if kits_real is not None and _same_path(resolved, kits_real):
+        if kits_real is not None and same_path(resolved, kits_real):
             return None
         return resolved
     except (OSError, RuntimeError, ValueError):
@@ -871,7 +871,7 @@ def inspect_kit_assets(
 ) -> dict:
     """Validate and inspect kit asset paths strictly within <vault_root>/_assets/."""
     raw_list = list(template_files)
-    vault_real = _real_path(paths.vault_root)
+    vault_real = real_path(paths.vault_root)
     assets_real, kits_real, assets_ok = _resolve_assets_root(vault_real)
 
     allowed_paths = []
@@ -966,7 +966,7 @@ def inspect_kit_assets(
             item_format = "bundle"
         elif exists and is_reg:
             kind_status = "file"
-            item_format = _file_extension(raw_path) or "unknown"
+            item_format = file_extension(raw_path) or "unknown"
         elif exists:
             kind_status = "file"
             item_format = "unknown"
@@ -975,7 +975,7 @@ def inspect_kit_assets(
                 kind_status = "missing"
                 item_format = "bundle"
             else:
-                ext = _file_extension(raw_path)
+                ext = file_extension(raw_path)
                 kind_status = "missing" if ext is not None else "pending_confirmation"
                 item_format = ext or "unknown"
 

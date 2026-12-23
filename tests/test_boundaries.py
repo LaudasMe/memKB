@@ -41,18 +41,6 @@ ALLOWED_DEPENDENCIES = {
 }
 # Baseline allowlist of cross-module private accesses to drain to empty.
 KNOWN_PRIVATE_ACCESSES = {
-    ("cli", "ops._PURGE_BACKUP_WARNING"),
-    ("cli", "ops._RESTORE_WARNING"),
-    ("kb_draft", "runtime._contains"),
-    ("kb_draft", "runtime._real_path"),
-    ("kb_draft", "runtime._same_path"),
-    ("kb_store", "kb_parser._file_extension"),
-    ("kb_store", "runtime._contains"),
-    ("kb_store", "runtime._real_path"),
-    ("kb_store", "runtime._same_path"),
-    ("ops", "db._database_files"),
-    ("ops", "kb_draft._SCHEMA"),
-    ("ops", "kb_draft._draft_lock"),
     ("ops", "kb_store._IGNORED_ASSET_ENTRIES"),
     ("ops", "kb_store._resolve_assets_root"),
     ("ops", "pref_store._PURGE_TABLES"),
@@ -60,7 +48,6 @@ KNOWN_PRIVATE_ACCESSES = {
     ("ops", "pref_store._check_text"),
     ("ops", "pref_store._parse_timestamp"),
     ("ops", "pref_store._view_sequence"),
-    ("pref_store", "db._database_files"),
 }
 EXPECTED_CLI_COMMANDS = {
     "init", "print-config", "doctor", "install", "mcp",

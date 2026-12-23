@@ -76,10 +76,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     commands.add_parser("mcp", help="serve the MCP stdio interface")
     backup = commands.add_parser("backup", help="save online snapshots of the two persistent databases")
     backup.add_argument("--out", required=True, metavar="DIR")
-    restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops._RESTORE_WARNING}")
+    restore = commands.add_parser("restore", help=f"restore both persistent databases. {ops.RESTORE_WARNING}")
     restore.add_argument("--from", dest="source", required=True, metavar="FILE")
     restore.add_argument("--confirm", action="store_true")
-    purge = commands.add_parser("purge-pref", help=f"permanently clear one preference. {ops._PURGE_BACKUP_WARNING}")
+    purge = commands.add_parser("purge-pref", help=f"permanently clear one preference. {ops.PURGE_BACKUP_WARNING}")
     purge.add_argument("--pref-id", required=True, metavar="ID")
     purge.add_argument("--confirm", action="store_true")
     commands.add_parser("reindex", help="rebuild the derived knowledge index from the Vault")
@@ -119,7 +119,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "vault-snapshot": ops.vault_snapshot, "purge-pref": ops.purge_pref,
             }[command]
             if command == "restore" and arguments["confirm"]:
-                print(ops._RESTORE_WARNING, file=sys.stderr)
+                print(ops.RESTORE_WARNING, file=sys.stderr)
             result = operation(**arguments)
             print(json.dumps(result, ensure_ascii=False))
             if command == "purge-pref" and result["status"] == "maintenance_pending":

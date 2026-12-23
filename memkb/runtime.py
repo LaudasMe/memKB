@@ -47,14 +47,16 @@ class RuntimePaths:
     config: Optional[WorkspaceConfig]
 
 
-def _real_path(path: Path) -> Path:
+def real_path(path: Path) -> Path:
+    """Expand and resolve a filesystem path, raising PATH_BOUNDARY_VIOLATION on error."""
     try:
         return path.expanduser().resolve()
     except (OSError, RuntimeError, ValueError) as error:
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Cannot resolve {path}: {error}") from error
 
 
-def _same_path(first: Path, second: Path) -> bool:
+def same_path(first: Path, second: Path) -> bool:
+    """Compare paths by identity, handling macOS case/Unicode aliases for missing paths."""
     if first == second:
         return True
     try:
@@ -76,20 +78,21 @@ def _same_path(first: Path, second: Path) -> bool:
         return False
 
 
-def _contains(root: Path, target: Path) -> bool:
-    return any(_same_path(root, parent) for parent in target.parents)
+def contains_path(root: Path, target: Path) -> bool:
+    """Return True when target is strictly inside root (excluding root itself)."""
+    return any(same_path(root, parent) for parent in target.parents)
 
 
 def paths_overlap(first: Path, second: Path) -> bool:
     """Detect identical or nested physical paths, including volume spelling aliases."""
-    return _same_path(first, second) or _contains(first, second) or _contains(second, first)
+    return same_path(first, second) or contains_path(first, second) or contains_path(second, first)
 
 
 def resolve_child_path(root: Path, target: PathLike) -> Path:
     """Return a physical path strictly below root for subsequent I/O."""
-    root = _real_path(root)
-    resolved = _real_path(root / target)
-    if _same_path(root, resolved) or not _contains(root, resolved):
+    root = real_path(root)
+    resolved = real_path(root / target)
+    if same_path(root, resolved) or not contains_path(root, resolved):
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION", f"Path {resolved} must be inside {root}"
         )
@@ -172,7 +175,7 @@ def _load_config(state_root: Path) -> Optional[WorkspaceConfig]:
 def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bool = False) -> RuntimePaths:
     """Read configuration and resolve the two roots without creating files."""
     state = os.environ.get("MEMKB_ROOT") or "~/.memkb"
-    state_root = _real_path(Path(state))
+    state_root = real_path(Path(state))
     if state_lock is not None:
         verify_directory_lock(state_root, state_lock)
     check_directory(state_root)
@@ -189,10 +192,10 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bo
     config = _load_config(state_root)
 
     env_vault = os.environ.get("MEMKB_VAULT")
-    bound_vault = _real_path(Path(config.vault_path)) if config else None
-    selected = _real_path(Path(env_vault)) if env_vault else bound_vault
-    vault_root = selected if selected is not None else _real_path(Path("~/Documents/AgentKB"))
-    if bound_vault is not None and not _same_path(bound_vault, vault_root):
+    bound_vault = real_path(Path(config.vault_path)) if config else None
+    selected = real_path(Path(env_vault)) if env_vault else bound_vault
+    vault_root = selected if selected is not None else real_path(Path("~/Documents/AgentKB"))
+    if bound_vault is not None and not same_path(bound_vault, vault_root):
         raise MemKBError(
             "CONFIG_CONFLICT", f"State is already bound to {bound_vault}; requested {vault_root}"
         )

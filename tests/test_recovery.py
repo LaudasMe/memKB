@@ -689,11 +689,11 @@ raise SystemExit(cli.main(sys.argv[3:]))
 import sys
 sys.path.insert(0, sys.argv[1])
 from memkb import cli, kb_draft
-original = kb_draft._draft_lock
+original = kb_draft.draft_lock
 def waiting(*args, **kwargs):
     print("RESTORE_WAITING", flush=True)
     return original(*args, **kwargs)
-kb_draft._draft_lock = waiting
+kb_draft.draft_lock = waiting
 raise SystemExit(cli.main(["restore", "--from", sys.argv[2], "--confirm"]))
 """
 

@@ -1136,7 +1136,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(before, snapshot_paths(ws.root))
         with closing(sqlite3.connect(database)) as connection:
             connection.execute("DROP TABLE draft_idempotency")
-            connection.execute(kb_draft._SCHEMA)
+            kb_draft.initialize_schema(connection)
         before = snapshot_paths(ws.root)
         self.assertEqual("ready", json.loads(self.cli("doctor"))["databases"]["draft_state"]["status"])
         self.assertEqual(before, snapshot_paths(ws.root))
