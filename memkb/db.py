@@ -12,6 +12,10 @@ from pathlib import Path
 from .runtime import MemKBError, lock_directory, resolve_child_path, resolve_runtime_paths
 
 BUSY_TIMEOUT_MS = 5000
+
+
+class InvalidSnapshot(sqlite3.DatabaseError):
+    """Raised when a packaged SQLite snapshot fails structural or content validation."""
 _SQLITE_BUSY_OR_LOCKED = (5, 6)  # SQLite result codes available before Python 3.11
 
 # SQLite's exclusive locking mode keeps the WAL index in memory. The child

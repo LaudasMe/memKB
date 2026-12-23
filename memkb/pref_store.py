@@ -319,7 +319,110 @@ def _render_markdown(preferences):
     return "\n".join(lines) + "\n"
 
 
-def _view_sequence(paths):
+def validate_pref_id(pref_id):
+    """Validate a preference identifier using the standard nonempty Unicode check."""
+    _check_text("pref_id", pref_id)
+
+
+_DIAGNOSIS_TABLES = frozenset((
+    "shared_preferences",
+    "preference_candidates",
+    "preference_statement_history",
+    "idempotency_keys",
+    "view_sync_meta",
+))
+
+
+def diagnose_database(paths, state_lock) -> dict:
+    """Strictly read-only health check for preferences.sqlite (never creates files)."""
+    queries = [
+        ("PRAGMA quick_check", ()),
+        ("PRAGMA foreign_key_check", ()),
+        ("SELECT name FROM sqlite_master WHERE type = 'table'", ()),
+    ]
+    rows = db.read_snapshot(paths.state_root, DATABASE, queries, state_lock=state_lock) if state_lock is not None else None
+    if rows is None:
+        return {"status": "missing", "reason": "created on first use"}
+    integrity, foreign_keys, existing_tables = rows
+    if (
+        integrity != [{"quick_check": "ok"}] or foreign_keys
+        or not _DIAGNOSIS_TABLES.issubset(row["name"] for row in existing_tables)
+    ):
+        raise sqlite3.DatabaseError(f"Database integrity or schema check failed: {DATABASE}")
+    return {"status": "ready"}
+
+
+def _check_value_types(connection):
+    for table in (*sorted(_DIAGNOSIS_TABLES), *sorted(_PURGE_TABLES)):
+        checks = []
+        for column, kind in connection.execute(
+            "SELECT name, lower(type) FROM pragma_table_info(?) WHERE upper(type) IN ('INTEGER', 'TEXT')", (table,)
+        ):
+            quoted = '"' + column.replace('"', '""') + '"'
+            checks.append(f"typeof({quoted}) NOT IN ('null', '{kind}')")
+        if checks and connection.execute(f"SELECT 1 FROM {table} WHERE {' OR '.join(checks)} LIMIT 1").fetchone():
+            raise db.InvalidSnapshot(f"Invalid value type in preference table {table}")
+    for (receipt,) in connection.execute("SELECT response_json FROM idempotency_keys"):
+        if not isinstance(json.loads(receipt), dict):
+            raise ValueError("Invalid preference request receipt")
+
+
+def validate_snapshot(connection: sqlite3.Connection) -> int:
+    """Strictly validate an immutable preference snapshot and return max(commit, rendered) seq."""
+    try:
+        validate_database(connection)
+    except sqlite3.DatabaseError as error:
+        if type(error) is not sqlite3.DatabaseError:
+            raise
+        raise db.InvalidSnapshot(str(error)) from error
+    connection.row_factory = sqlite3.Row
+    view = connection.execute(
+        "SELECT last_commit_seq, last_rendered_seq FROM view_sync_meta WHERE view_name = ?",
+        (VIEW_NAME,),
+    ).fetchone()
+    if any(type(sequence) is not int or sequence < 0 for sequence in view):
+        raise db.InvalidSnapshot("Invalid preference view sequence")
+    try:
+        _check_value_types(connection)
+        view_snapshot(connection)
+        for row in connection.execute(
+            "SELECT created_at FROM preference_candidates WHERE status = 'PENDING'"
+        ):
+            _parse_timestamp(row[0])
+    except (AttributeError, TypeError, ValueError, RecursionError) as error:
+        raise db.InvalidSnapshot("Preference snapshot cannot produce a valid view or request receipt") from error
+    return max(view)
+
+
+def read_surviving_view_sequence(snapshot):
+    """Best-effort read of the highest valid view sequence from a possibly damaged snapshot."""
+    try:
+        with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+            connection.execute("PRAGMA trusted_schema=OFF")
+            row = connection.execute(_VIEW_META_SQL, (VIEW_NAME,)).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    if row is not None and all(type(value) is int and value >= 0 for value in row[:2]):
+        return max(row[:2])
+    return None
+
+
+def prepare_restored_view(paths, sequence, descriptor):
+    """Advance view_sync_meta to sequence and capture the snapshot to publish after restore."""
+    with db.write_connection(
+        paths.state_root, DATABASE, create=False, state_lock=descriptor, allow_restore=True,
+    ) as connection:
+        with db.write_transaction(connection):
+            connection.execute(
+                "UPDATE view_sync_meta SET last_commit_seq = ?, last_rendered_seq = 0, last_error = NULL "
+                "WHERE view_name = ?",
+                (sequence, VIEW_NAME),
+            )
+            return view_snapshot(connection)
+
+
+def read_view_sequence(paths):
+    """Read the commit sequence marker from views/USER.md if present."""
     mode = existing_path_mode(paths.state_root, VIEW_PATH)
     if mode is None:
         return None
@@ -333,7 +436,7 @@ def _view_sequence(paths):
 
 def _view_seed(paths):
     with suppress(OSError, MemKBError):
-        return _view_sequence(paths) or 0
+        return read_view_sequence(paths) or 0
     return 0
 
 
@@ -386,7 +489,7 @@ def read_preferences(paths, state_lock, *, scope="GLOBAL", render_markdown=False
         meta = _view_meta(rows)
         revoked_matches = [match for page in revoked_pages for match in page]
     try:
-        disk_sequence = _view_sequence(paths) if state_lock is not None else None
+        disk_sequence = read_view_sequence(paths) if state_lock is not None else None
         if disk_sequence is None:
             up_to_date = meta["last_commit_seq"] == 0 and (
                 state_lock is None or not (paths.state_root / VIEW_PATH).exists()
@@ -921,7 +1024,7 @@ def refresh_view(paths, snapshot, *, state_lock=None, restoring=False, force=Fal
                 if directory != paths.state_root / "views":
                     raise MemKBError("PATH_BOUNDARY_VIOLATION", "Expected a real views directory")
                 directory.mkdir(exist_ok=True)
-                disk_sequence = _view_sequence(paths)
+                disk_sequence = read_view_sequence(paths)
                 if (restoring or force) and (disk_sequence or 0) > snapshot.sequence:
                     code = "RESTORE_FAILED" if restoring else "VIEW_SYNC_FAILED"
                     raise MemKBError(code, "The view advanced past the requested sequence")

@@ -139,6 +139,67 @@ def initialize_schema(connection):
     connection.execute(_SCHEMA)
 
 
+class UninitializedDraft(db.InvalidSnapshot):
+    """Raised when a draft database file exists without an initialized schema."""
+
+
+_DRAFT_COLUMNS = """SELECT name, type, "notnull", pk FROM pragma_table_info('draft_idempotency')"""
+
+
+def diagnose_database(paths: RuntimePaths, state_lock) -> dict:
+    """Strictly read-only health check for draft_state.sqlite (subset column check)."""
+    queries = [
+        ("PRAGMA quick_check", ()),
+        ("PRAGMA foreign_key_check", ()),
+        ("SELECT name FROM sqlite_master WHERE type = 'table'", ()),
+        (_DRAFT_COLUMNS, ()),
+    ]
+    rows = db.read_snapshot(paths.state_root, DRAFT_DATABASE, queries, state_lock=state_lock) if state_lock is not None else None
+    if rows is None:
+        return {"status": "missing", "reason": "created on first use"}
+    integrity, foreign_keys, existing_tables, columns = rows
+    if (
+        integrity != [{"quick_check": "ok"}] or foreign_keys
+        or "draft_idempotency" not in {row["name"] for row in existing_tables}
+    ):
+        raise sqlite3.DatabaseError(f"Database integrity or schema check failed: {DRAFT_DATABASE}")
+    with closing(sqlite3.connect(":memory:")) as schema:
+        initialize_schema(schema)
+        expected = set(schema.execute(_DRAFT_COLUMNS))
+    if not expected.issubset(tuple(row.values()) for row in columns):
+        raise sqlite3.DatabaseError(f"Database schema check failed: {DRAFT_DATABASE}")
+    return {"status": "ready"}
+
+
+def validate_snapshot(connection: sqlite3.Connection) -> None:
+    """Strictly validate an immutable draft database snapshot for backup/restore."""
+    if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+        raise UninitializedDraft("Draft store exists without an initialized schema")
+    with closing(sqlite3.connect(":memory:")) as schema:
+        initialize_schema(schema)
+        expected = schema.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    if (
+        connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+        or connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() != expected
+    ):
+        raise db.InvalidSnapshot("Draft database integrity or schema check failed")
+    for row in connection.execute(
+        "SELECT request_id, payload_hash, note_id, initial_rel_path, write_state, indexed,"
+        " response_json, created_at, updated_at FROM draft_idempotency"
+    ):
+        request, digest, note_id, rel_path, state, indexed, response, created, updated = row
+        try:
+            if (
+                any(not isinstance(value, str) for value in
+                    (request, digest, note_id, rel_path, state, response, created, updated))
+                or type(indexed) is not int or indexed not in (0, 1)
+                or not isinstance(json.loads(response), dict)
+            ):
+                raise ValueError("invalid value in draft request")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise db.InvalidSnapshot(f"Invalid draft request row: {request!r}") from error
+
+
 def load_template_sections(paths: RuntimePaths, doc_type: str):
     """Safely read _templates/<doc_type>.md and extract required H2 headings (shared with doctor)."""
     template_rel_path = f"{TEMPLATES_DIR}/{doc_type}.md"

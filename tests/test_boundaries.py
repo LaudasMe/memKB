@@ -43,11 +43,6 @@ ALLOWED_DEPENDENCIES = {
 KNOWN_PRIVATE_ACCESSES = {
     ("ops", "kb_store._IGNORED_ASSET_ENTRIES"),
     ("ops", "kb_store._resolve_assets_root"),
-    ("ops", "pref_store._PURGE_TABLES"),
-    ("ops", "pref_store._VIEW_META_SQL"),
-    ("ops", "pref_store._check_text"),
-    ("ops", "pref_store._parse_timestamp"),
-    ("ops", "pref_store._view_sequence"),
 }
 EXPECTED_CLI_COMMANDS = {
     "init", "print-config", "doctor", "install", "mcp",

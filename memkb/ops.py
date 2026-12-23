@@ -847,41 +847,8 @@ def _check_trigram() -> dict:
     return {"status": "ready"}
 
 
-_DRAFT_COLUMNS = """SELECT name, type, "notnull", pk FROM pragma_table_info('draft_idempotency')"""
-
-
-def _check_database(paths: RuntimePaths, name: str, tables: tuple, state_lock) -> dict:
-    queries = [
-        ("PRAGMA quick_check", ()),
-        ("PRAGMA foreign_key_check", ()),
-        ("SELECT name FROM sqlite_master WHERE type = 'table'", ()),
-    ]
-    if name == kb_draft.DRAFT_DATABASE:
-        queries.append((_DRAFT_COLUMNS, ()))
-    rows = db.read_snapshot(paths.state_root, name, queries, state_lock=state_lock) if state_lock is not None else None
-    if rows is None:
-        return {"status": "missing", "reason": "created on first use"}
-    integrity, foreign_keys, existing_tables, *columns = rows
-    if (
-        integrity != [{"quick_check": "ok"}] or foreign_keys
-        or not set(tables).issubset(row["name"] for row in existing_tables)
-    ):
-        raise sqlite3.DatabaseError(f"Database integrity or schema check failed: {name}")
-    if columns:
-        with closing(sqlite3.connect(":memory:")) as schema:
-            kb_draft.initialize_schema(schema)
-            expected = set(schema.execute(_DRAFT_COLUMNS))
-        if not expected.issubset(tuple(row.values()) for row in columns[0]):
-            raise sqlite3.DatabaseError(f"Database schema check failed: {name}")
-    return {"status": "ready"}
-
-
 def _check_preferences(paths: RuntimePaths, state_lock) -> dict:
-    result = _check_database(
-        paths, pref_store.DATABASE,
-        ("shared_preferences", "preference_candidates", "preference_statement_history",
-         "idempotency_keys", "view_sync_meta"), state_lock,
-    )
+    result = pref_store.diagnose_database(paths, state_lock)
     preferences = pref_store.read_preferences(paths, state_lock)
     return {
         **result,
@@ -1380,7 +1347,7 @@ def _check_workspace_databases(paths):
     with db.state_access(paths.state_root, shared=True) as descriptor:
         return {
             "preferences": _checked(_check_preferences, paths, descriptor),
-            "draft_state": _checked(_check_database, paths, kb_draft.DRAFT_DATABASE, ("draft_idempotency",), descriptor),
+            "draft_state": _checked(kb_draft.diagnose_database, paths, descriptor),
             "kb_index": kb_store.diagnose_index(paths, state_lock=descriptor),
         }
 
@@ -1562,88 +1529,14 @@ def _transfer(directory_fd, name, destination_fd=None, *, destination_name=None)
     return digest.hexdigest()
 
 
-def _initialize_draft(connection):
-    kb_draft.initialize_schema(connection)
-
-
-class _InvalidSnapshot(sqlite3.DatabaseError):
-    pass
-
-
-class _UninitializedDraft(_InvalidSnapshot):
-    pass
-
-
-def _check_preference_value_types(connection):
-    for table in ("shared_preferences", "preference_statement_history", "preference_candidates",
-                  "idempotency_keys", "view_sync_meta", *sorted(pref_store._PURGE_TABLES)):
-        checks = []
-        for column, kind in connection.execute(
-            "SELECT name, lower(type) FROM pragma_table_info(?) WHERE upper(type) IN ('INTEGER', 'TEXT')", (table,)
-        ):
-            quoted = '"' + column.replace('"', '""') + '"'
-            checks.append(f"typeof({quoted}) NOT IN ('null', '{kind}')")
-        if checks and connection.execute(f"SELECT 1 FROM {table} WHERE {' OR '.join(checks)} LIMIT 1").fetchone():
-            raise _InvalidSnapshot(f"Invalid value type in preference table {table}")
-    for (receipt,) in connection.execute("SELECT response_json FROM idempotency_keys"):
-        if not isinstance(json.loads(receipt), dict):
-            raise ValueError("Invalid preference request receipt")
-
-
 def _validate_packaged_database(path):
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
         connection.execute("PRAGMA trusted_schema=OFF")
         if connection.execute("PRAGMA foreign_key_check").fetchone():
-            raise _InvalidSnapshot(f"Foreign key check failed for {path.name}")
+            raise db.InvalidSnapshot(f"Foreign key check failed for {path.name}")
         if path.name == pref_store.DATABASE:
-            try:
-                pref_store.validate_database(connection)
-            except sqlite3.DatabaseError as error:
-                if type(error) is not sqlite3.DatabaseError:
-                    raise
-                raise _InvalidSnapshot(str(error)) from error
-            connection.row_factory = sqlite3.Row
-            view = connection.execute(
-                "SELECT last_commit_seq, last_rendered_seq FROM view_sync_meta WHERE view_name = ?",
-                (pref_store.VIEW_NAME,),
-            ).fetchone()
-            if any(type(sequence) is not int or sequence < 0 for sequence in view):
-                raise _InvalidSnapshot("Invalid preference view sequence")
-            try:
-                _check_preference_value_types(connection)
-                pref_store.view_snapshot(connection)
-                for row in connection.execute(
-                    "SELECT created_at FROM preference_candidates WHERE status = 'PENDING'"
-                ):
-                    pref_store._parse_timestamp(row[0])
-            except (AttributeError, TypeError, ValueError, RecursionError) as error:
-                raise _InvalidSnapshot("Preference snapshot cannot produce a valid view or request receipt") from error
-            return max(view)
-        if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
-            raise _UninitializedDraft("Draft store exists without an initialized schema")
-        with closing(sqlite3.connect(":memory:")) as schema:
-            _initialize_draft(schema)
-            expected = schema.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
-        if (
-            connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]
-            or connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() != expected
-        ):
-            raise _InvalidSnapshot("Draft database integrity or schema check failed")
-        for row in connection.execute(
-            "SELECT request_id, payload_hash, note_id, initial_rel_path, write_state, indexed,"
-            " response_json, created_at, updated_at FROM draft_idempotency"
-        ):
-            request, digest, note_id, rel_path, state, indexed, response, created, updated = row
-            try:
-                if (
-                    any(not isinstance(value, str) for value in
-                        (request, digest, note_id, rel_path, state, response, created, updated))
-                    or type(indexed) is not int or indexed not in (0, 1)
-                    or not isinstance(json.loads(response), dict)
-                ):
-                    raise ValueError("invalid value in draft request")
-            except (TypeError, ValueError, RecursionError) as error:
-                raise _InvalidSnapshot(f"Invalid draft request row: {request!r}") from error
+            return pref_store.validate_snapshot(connection)
+        kb_draft.validate_snapshot(connection)
         return None
 
 
@@ -1721,23 +1614,11 @@ def _database_damage(error):
     # diagnostics qualify, never ordinary permission, I/O or busy failures.
     code = getattr(error, "sqlite_errorcode", 0) & 0xFF
     return (
-        isinstance(error, _InvalidSnapshot)
+        isinstance(error, db.InvalidSnapshot)
         or code in (11, 26)  # SQLITE_CORRUPT, SQLITE_NOTADB
         or str(error) in ("database disk image is malformed", "file is not a database")
         or str(error).startswith(("malformed database schema", "Could not decode to UTF-8 column"))
     )
-
-
-def _read_surviving_view_sequence(snapshot):
-    try:
-        with closing(sqlite3.connect(f"{snapshot.as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
-            connection.execute("PRAGMA trusted_schema=OFF")
-            row = connection.execute(pref_store._VIEW_META_SQL, (pref_store.VIEW_NAME,)).fetchone()
-    except sqlite3.DatabaseError:
-        return None
-    if row is not None and all(type(value) is int and value >= 0 for value in row[:2]):
-        return max(row[:2])
-    return None
 
 
 def _export_database(root, work, work_fd, output_fd, name, initialize, *, rescue):
@@ -1752,11 +1633,11 @@ def _export_database(root, work, work_fd, output_fd, name, initialize, *, rescue
             except FileNotFoundError:
                 header = b""
             if header and header != b"SQLite format 3\x00":
-                raise _InvalidSnapshot(f"Invalid SQLite header in {name}")
+                raise db.InvalidSnapshot(f"Invalid SQLite header in {name}")
         present = db.online_backup(root, name, snapshot, initialize)
         try:
             sequence = _validate_packaged_database(snapshot)
-        except _UninitializedDraft:
+        except kb_draft.UninitializedDraft:
             with closing(sqlite3.connect(snapshot)) as connection:
                 initialize(connection)
             sequence = _validate_packaged_database(snapshot)
@@ -1767,7 +1648,7 @@ def _export_database(root, work, work_fd, output_fd, name, initialize, *, rescue
         if not rescue or not _database_damage(error):
             raise
         originals = _preserve_database_files(root, name, output_fd, prefix="damaged")
-        sequence = _read_surviving_view_sequence(snapshot) if name == pref_store.DATABASE else None
+        sequence = pref_store.read_surviving_view_sequence(snapshot) if name == pref_store.DATABASE else None
         return {
             "source_present": True, "status": "damaged", "preserved_files": originals, "reason": str(error),
         }, sequence
@@ -1785,7 +1666,7 @@ def _write_backup(paths, directory, *, rescue=False):
     with _backup_destination(directory) as output:
         with tempfile.TemporaryDirectory(prefix=".backup-work-", dir=paths.state_root) as work:
             with _directory_fd(Path(work)) as work_fd:
-                for name, initialize in zip(_DATABASES, (pref_store.initialize_schema, _initialize_draft)):
+                for name, initialize in zip(_DATABASES, (pref_store.initialize_schema, kb_draft.initialize_schema)):
                     entry, view_sequence = _export_database(
                         paths.state_root, Path(work), work_fd, output, name, initialize, rescue=rescue,
                     )
@@ -1863,7 +1744,7 @@ def _verify_restore_files(directory, directory_fd, manifest, *, copy_to=None):
 def _begin_restore(paths, source, requested):
     root = paths.state_root
     _check_vault_directory(root / Path(pref_store.VIEW_PATH).parent)
-    disk_sequence = pref_store._view_sequence(paths) or 0
+    disk_sequence = pref_store.read_view_sequence(paths) or 0
     staging = Path(tempfile.mkdtemp(prefix=".restore-data-", dir=root))
     try:
         with _directory_fd(source.parent) as source_fd, _directory_fd(staging) as staging_fd:
@@ -1960,16 +1841,7 @@ def _replace_live_database(root, staging, name):
 
 
 def _publish_restored_view(paths, sequence, descriptor):
-    with db.write_connection(
-        paths.state_root, pref_store.DATABASE, create=False, state_lock=descriptor, allow_restore=True,
-    ) as connection:
-        with db.write_transaction(connection):
-            connection.execute(
-                "UPDATE view_sync_meta SET last_commit_seq = ?, last_rendered_seq = 0, last_error = NULL "
-                "WHERE view_name = ?",
-                (sequence, pref_store.VIEW_NAME),
-            )
-            snapshot = pref_store.view_snapshot(connection)
+    snapshot = pref_store.prepare_restored_view(paths, sequence, descriptor)
     warning = pref_store.refresh_view(paths, snapshot, state_lock=descriptor, restoring=True)
     if warning is not None:
         raise MemKBError("RESTORE_FAILED", warning)
@@ -2058,7 +1930,7 @@ def purge_pref(*, pref_id, confirm):
     """Remove one explicitly confirmed preference through the maintenance CLI."""
     if confirm is not True:
         raise MemKBError("CONFIRMATION_REQUIRED", "Specify the target preference ID and rerun with --confirm")
-    pref_store._check_text("pref_id", pref_id)
+    pref_store.validate_pref_id(pref_id)
     paths = resolve_runtime_paths()
     try:
         with db.state_access(paths.state_root) as state_lock:
