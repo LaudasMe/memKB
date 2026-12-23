@@ -21,7 +21,7 @@ from uuid import UUID
 
 from helpers import REPO, WorkspaceFixture, isolated_workspace, snapshot_paths
 from memkb import cli as memkb_cli
-from memkb import kb_draft, ops, runtime
+from memkb import kb_draft, ops, ops_hosts, runtime
 
 
 KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits")
@@ -1009,13 +1009,13 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(0, self.install().returncode)
         _, fragments, _ = self.config_sections()
         generated = fragments["Codex"]
-        self.assertEqual(["mcp"], ops._codex_server_legacy(generated)["args"])
+        self.assertEqual(["mcp"], ops_hosts._codex_server_legacy(generated)["args"])
         for tail in ('[unclosed\n', '[unrelated]\nstray text\n', '[unrelated]\nnote = """unfinished\n'):
             with self.subTest(tail=tail):
                 ws.hosts["Codex"].write_text(generated + tail, encoding="utf-8")
                 before = snapshot_paths(ws.root)
                 with self.assertRaises(ValueError):
-                    ops._codex_server_legacy(generated + tail)
+                    ops_hosts._codex_server_legacy(generated + tail)
                 self.assertEqual("invalid", json.loads(self.cli("doctor"))["hosts"]["codex"]["status"])
                 self.assertEqual(before, snapshot_paths(ws.root))
 

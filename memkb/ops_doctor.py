@@ -18,13 +18,8 @@ from .kb_parser import (
 from .ops import (
     SKILL_SOURCE,
     VAULT_ASSETS,
-    agy_server,
-    check_host,
     check_trigram,
-    codex_server,
-    connection_settings,
     correct_link,
-    dsh_server,
     has_valid_git_repository,
     home_path,
     host_paths,
@@ -33,6 +28,13 @@ from .ops import (
     run_checked,
     same_location,
     vault_file_exists,
+)
+from .ops_hosts import (
+    agy_server,
+    check_host,
+    codex_server,
+    connection_settings,
+    dsh_server,
 )
 from .runtime import MemKBError, RuntimePaths, resolve_child_path, resolve_runtime_paths
 
