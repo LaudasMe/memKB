@@ -1,10 +1,13 @@
 """Static module boundary checks and refactoring equivalence baselines."""
 
 import ast
+import hashlib
 import json
 import os
+import re
 import shutil
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -387,19 +390,48 @@ class ModuleBoundaryTests(unittest.TestCase):
                 self.assertEqual(expected_priv, priv)
 
 
+EXPECTED_DESCRIPTOR_SHA256 = "9b9e1df36af35d8158c4fdb209db8352eec41f03695cee441fdca0d9f74bf344"
+
+
 class ContractBaselineTests(unittest.TestCase):
     def test_ten_mcp_tools_and_cli_surface(self):
         self.assertEqual(EXPECTED_TOOLS, tuple(sorted(contracts.TOOLS)))
+        descriptors = [contracts.TOOLS[name].descriptor() for name in EXPECTED_TOOLS]
+        digest = hashlib.sha256(
+            json.dumps(descriptors, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(EXPECTED_DESCRIPTOR_SHA256, digest)
+
         with isolated_workspace() as ws:
             help_res = ws.run([str(ws.entry), "--help"])
             self.assertEqual(0, help_res.returncode, help_res.stderr)
-            for name in EXPECTED_CLI_COMMANDS:
-                self.assertIn(name, help_res.stdout)
+            match = re.search(r"\{([^}]+)\}", help_res.stdout)
+            self.assertIsNotNone(match, help_res.stdout)
+            self.assertEqual(EXPECTED_CLI_COMMANDS, set(match.group(1).split(",")))
 
             cfg_res = ws.run([str(ws.entry), "print-config"])
             self.assertEqual(0, cfg_res.returncode, cfg_res.stderr)
-            for marker in ("Codex", "Antigravity", "DeepSeek Harness", "MEMKB_ROOT", "MEMKB_VAULT"):
-                self.assertIn(marker, cfg_res.stdout)
+            normalized_cfg = (
+                cfg_res.stdout
+                .replace(str(ws.entry), "<ENTRY>")
+                .replace(str(ws.state), "<STATE>")
+                .replace(str(ws.vault), "<VAULT>")
+            )
+            section_headers = [
+                line for line in normalized_cfg.splitlines()
+                if line.startswith(("Codex ", "Antigravity ", "DeepSeek Harness "))
+            ]
+            self.assertEqual(
+                [
+                    "Codex command",
+                    "Codex TOML",
+                    "Antigravity JSON",
+                    "DeepSeek Harness YAML (mcpServers-compatible clients)",
+                    "DeepSeek Harness native Cordis overlay (cordis.patch.yml)",
+                ],
+                section_headers,
+            )
+            self.assertLess(normalized_cfg.index("MEMKB_ROOT"), normalized_cfg.index("MEMKB_VAULT"))
 
             init_res = ws.run([str(ws.entry), "init"])
             self.assertEqual(0, init_res.returncode, init_res.stderr)
@@ -407,7 +439,9 @@ class ContractBaselineTests(unittest.TestCase):
             ws.skill.unlink()
             dry_res = ws.run([str(ws.entry), "install", "--dry-run"])
             self.assertEqual(0, dry_res.returncode, dry_res.stderr)
-            self.assertIn("SQLite FTS5 trigram:", dry_res.stdout)
+            dry_lines = dry_res.stdout.splitlines()
+            self.assertEqual("SQLite FTS5 trigram: available", dry_lines[0])
+            self.assertTrue(any("SKILL.md" in line for line in dry_lines[1:]))
 
             doc_res = ws.run([str(ws.entry), "doctor"])
             self.assertEqual(0, doc_res.returncode, doc_res.stderr)
@@ -440,15 +474,11 @@ class ContractBaselineTests(unittest.TestCase):
 
 class KitDiagnosticBaselineTests(unittest.TestCase):
     def setUp(self):
-        self.ctx = isolated_workspace()
-        self.ws = self.ctx.__enter__()
-        self.env_patch = patch.dict(os.environ, self.ws.env, clear=True)
-        self.env_patch.start()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.ws = stack.enter_context(isolated_workspace())
+        stack.enter_context(patch.dict(os.environ, self.ws.env, clear=True))
         ops.init_workspace()
-
-    def tearDown(self):
-        self.env_patch.stop()
-        self.ctx.__exit__(None, None, None)
 
     def _write(self, rel_path, content):
         target = self.ws.vault / rel_path
@@ -550,26 +580,49 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
         )
 
     def test_top_level_and_kits_root_symlinks_mark_incomplete(self):
-        outside = self.ws.root / "outside-top"
-        outside.mkdir()
+        # 1. Only top-level knowledge dir is a symlink.
+        outside_top = self.ws.root / "outside-top"
+        outside_top.mkdir()
         top_dir = self.ws.vault / "40-concepts"
         shutil.rmtree(top_dir)
-        top_dir.symlink_to(outside)
+        top_dir.symlink_to(outside_top)
+        top_report = ops_doctor.doctor()["kit_assets"]
+        self.assertEqual("attention", top_report["status"])
+        self.assertTrue(top_report["orphan_scan_incomplete"])
+        self.assertEqual(INCOMPLETE_WARNING, top_report["warning"])
+        self.assertEqual(
+            [("40-concepts", "PATH_BOUNDARY_VIOLATION")],
+            [(item["rel_path"], item["code"]) for item in top_report["unreadable_notes"]],
+        )
+        top_dir.unlink()
+        top_dir.mkdir()
 
+        # 2. Only _assets/kits pointing outside _assets/.
         kits_dir = self.ws.vault / "_assets/kits"
         shutil.rmtree(kits_dir)
         kits_outside = self.ws.root / "outside-kits"
         kits_outside.mkdir()
+        (kits_outside / "unwalked.docx").write_bytes(b"out")
         kits_dir.symlink_to(kits_outside)
+        ext_report = ops_doctor.doctor()["kit_assets"]
+        self.assertEqual("attention", ext_report["status"])
+        self.assertTrue(ext_report["orphan_scan_incomplete"])
+        self.assertEqual(INCOMPLETE_WARNING, ext_report["warning"])
+        self.assertEqual([], ext_report["unreadable_notes"])
+        self.assertEqual([], ext_report["orphan_assets"])
 
-        report = ops_doctor.doctor()["kit_assets"]
-        self.assertEqual("attention", report["status"])
-        self.assertTrue(report["orphan_scan_incomplete"])
-        self.assertEqual(INCOMPLETE_WARNING, report["warning"])
-        self.assertIn(
-            ("40-concepts", "PATH_BOUNDARY_VIOLATION"),
-            [(item["rel_path"], item["code"]) for item in report["unreadable_notes"]],
-        )
+        # 3. Only _assets/kits pointing to another real dir inside _assets/.
+        kits_dir.unlink()
+        internal_target = self.ws.vault / "_assets/internal-kits"
+        internal_target.mkdir()
+        (internal_target / "hidden.docx").write_bytes(b"in")
+        kits_dir.symlink_to(internal_target)
+        int_report = ops_doctor.doctor()["kit_assets"]
+        self.assertEqual("attention", int_report["status"])
+        self.assertTrue(int_report["orphan_scan_incomplete"])
+        self.assertEqual(INCOMPLETE_WARNING, int_report["warning"])
+        self.assertEqual([], int_report["unreadable_notes"])
+        self.assertEqual([], int_report["orphan_assets"])
 
     def test_assets_root_boundary_violation_marks_incomplete(self):
         outside = self.ws.root / "outside-assets"
@@ -648,46 +701,85 @@ class KitDiagnosticBaselineTests(unittest.TestCase):
         target_dir.mkdir()
         target_file = kits / "stat-fail.docx"
         target_file.write_bytes(b"s")
+        alias_dir = self.ws.vault / "_assets/shared"
+        alias_dir.mkdir()
+        alias_link = alias_dir / "alias-fail.docx"
+        alias_link.symlink_to(target_file)
         self._write(
             "50-kits/stat-kit.md",
             "---\nid: sf1\ntitle: SF\ntype: kit\nstatus: verified\ntags: [t]\n"
-            "updated_at: 2026-12-23\nsummary: s\ntemplate_files: [_assets/kits/stat-fail.docx]\n---\nbody\n",
+            "updated_at: 2026-12-23\nsummary: s\ntemplate_files: [_assets/shared/alias-fail.docx]\n---\nbody\n",
         )
 
+        # 1. os.listdir failure in orphan scan marks incomplete and skips dir.
         real_listdir = os.listdir
+        listdir_hits = []
 
         def fake_listdir(path):
             if Path(path) == target_dir:
+                listdir_hits.append(path)
                 raise PermissionError(13, "Permission denied", str(path))
             return real_listdir(path)
 
         with patch("os.listdir", side_effect=fake_listdir):
             report = ops_doctor.doctor()["kit_assets"]
+        self.assertTrue(listdir_hits)
         self.assertTrue(report["orphan_scan_incomplete"])
         self.assertEqual(INCOMPLETE_WARNING, report["warning"])
         self.assertNotIn("_assets/kits/unreadable-dir", report["orphan_assets"])
 
+        # 2. Resource inspection stat failure degrades to asset_missing.
         real_stat = os.stat
+        resource_stat_hits = []
 
-        def fake_stat(path, *args, **kwargs):
+        def fake_resource_stat(path, *args, **kwargs):
             if isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)) == target_file:
+                resource_stat_hits.append(path)
                 raise OSError("stat failed")
             return real_stat(path, *args, **kwargs)
 
-        with patch("memkb.ops_doctor.os.stat", side_effect=fake_stat):
-            stat_report = ops_doctor.doctor()["kit_assets"]
-        self.assertNotIn("_assets/kits/stat-fail.docx", stat_report["orphan_assets"])
+        with patch("memkb.kb_resources.os.stat", side_effect=fake_resource_stat):
+            res_stat_report = ops_doctor.doctor()["kit_assets"]
+        self.assertTrue(resource_stat_hits)
+        self.assertEqual(["asset_missing"], res_stat_report["broken_formal_kits"][0]["reasons"])
+        self.assertEqual(["_assets/shared/alias-fail.docx"], res_stat_report["broken_formal_kits"][0]["missing_assets"])
 
+        # 3. Reference-collection stat failure only drops inode identity (no false broken kit).
+        real_record_inodes = ops_doctor._record_reference_inodes
+        ref_stat_hits = []
+
+        def fake_record_inodes(state, asset, *, is_historical):
+            def fail_ref_stat(path, *args, **kwargs):
+                if isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)) == target_file:
+                    ref_stat_hits.append(path)
+                    raise OSError("ref stat failed")
+                return real_stat(path, *args, **kwargs)
+
+            with patch.object(ops_doctor.os, "stat", side_effect=fail_ref_stat):
+                return real_record_inodes(state, asset, is_historical=is_historical)
+
+        with patch.object(ops_doctor, "_record_reference_inodes", side_effect=fake_record_inodes):
+            ref_stat_report = ops_doctor.doctor()["kit_assets"]
+        self.assertTrue(ref_stat_hits)
+        self.assertEqual([], ref_stat_report["broken_formal_kits"])
+        # Because alias path differs from target_file path, losing inode exposes target_file as orphan.
+        self.assertIn("_assets/kits/stat-fail.docx", ref_stat_report["orphan_assets"])
+
+        # 4. Orphan-scan lstat failure falls back to path matching (inode unavailable).
         real_lstat = Path.lstat
+        lstat_hits = []
 
         def fake_lstat(self_path, *args, **kwargs):
             if self_path == target_file:
+                lstat_hits.append(self_path)
                 raise OSError("lstat failed")
             return real_lstat(self_path, *args, **kwargs)
 
         with patch.object(Path, "lstat", fake_lstat):
             lstat_report = ops_doctor.doctor()["kit_assets"]
-        self.assertNotIn("_assets/kits/stat-fail.docx", lstat_report["orphan_assets"])
+        self.assertTrue(lstat_hits)
+        self.assertEqual([], lstat_report["broken_formal_kits"])
+        self.assertIn("_assets/kits/stat-fail.docx", lstat_report["orphan_assets"])
 
 
 if __name__ == "__main__":

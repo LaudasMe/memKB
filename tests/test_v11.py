@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
-from memkb import __version__, kb_draft, kb_store, ops_doctor
+from memkb import __version__, ops_doctor
 from memkb.kb_draft import DRAFT_DATABASE, kb_write_draft
 from memkb.kb_parser import classify_note, infer_file_format, parse_frontmatter
 from memkb.kb_store import INDEX_DATABASE, INDEX_SCHEMA_VERSION, kb_map, kb_read, kb_search

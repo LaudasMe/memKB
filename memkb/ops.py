@@ -1,4 +1,4 @@
-"""Workspace initialization, installation, diagnostics and recovery."""
+"""Workspace initialization, installation, upgrade, Git snapshots and shared checks."""
 
 import errno
 import json
