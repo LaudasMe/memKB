@@ -1,32 +1,190 @@
-# memKB 代码仓
+# memKB
 
-memKB 是本机跨 Agent 偏好记忆与 Obsidian 知识库引擎。
+**memKB** 是面向本地多 Agent（Codex、Antigravity、DeepSeek Harness 及任意支持 CLI / MCP 的宿主）的单机跨 Agent 全局偏好记忆与 Obsidian 知识库引擎。
 
-- [PM 管理仓](../memKB/README.md)
-- [V1.0 正式 SPEC 与验收清单](../memKB/版本需求/V1.0-正式SPEC与验收清单.md)已冻结，正式开发按该版本推进。
-- [V1.0 代码仓骨架与模块边界方案](../memKB/产品设计/memKB-V1.0-代码仓骨架与模块边界方案.md)
+- **当前版本**：`1.1.0`（`SCHEMA_VERSION = 1`，`INDEX_SCHEMA_VERSION = 1`）
+- **实现方式**：Python 3.9+ 标准库零第三方依赖，CLI 与原生 JSON-RPC 2.0 stdio MCP 共享同一套 10 工具契约
+- **核心架构**：SQLite 偏好库（`preferences.sqlite` + 只读视图 `views/USER.md`）+ Obsidian Markdown 知识库（默认 `~/Documents/AgentKB`）+ 可删重建的 SQLite FTS5 `trigram` 衍生索引（`kb-index.sqlite`）+ 独立草稿持久幂等库（`draft_state.sqlite`）
 
-## 初始化本地工作区
+---
 
-在 macOS 上使用 Python 3.9 或更高版本及 Git。从代码仓根目录运行以下任一入口。
+## 环境要求
+
+- **操作系统**：macOS（主验证环境；APFS 下已覆盖 AT-18 性能基线）
+- **Python**：`>= 3.9`（自带 SQLite 需支持 FTS5 `trigram` 分词；缺失时偏好域仍完全可用，知识域返回降级提示）
+- **Git**：用于初始化和管理 Vault 本地仓库快照
+- **可选**：Obsidian（建议 1.11.5+），用于人工审阅草稿、晋升状态与使用 `治理看板.base`
+
+---
+
+## 快速安装
+
+克隆仓库后在仓库根目录执行（安装脚本会自动检查 Python 版本并调用 `./bin/memkb install`）：
+
+```sh
+# 1. 先预览安装步骤（不写入任何文件）
+./scripts/install.sh --dry-run
+
+# 2. 执行安装
+./scripts/install.sh
+```
+
+`install.sh` 会完成以下操作：
+1. 软链命令入口到 `~/.local/bin/memkb`（使用 `python3 -I -B` 隔离外部 `PYTHONPATH`）
+2. 复制通用 Skill 到 `~/.agents/skills/memory-kb/SKILL.md`
+3. 初始化状态目录 `MEMKB_ROOT`（默认 `~/.memkb`）与 Vault 目录 `MEMKB_VAULT`（默认 `~/Documents/AgentKB`），创建目录骨架、本地 Git 仓库、`.gitignore`、`INDEX.md`、`治理看板.base` 和 5 类 `_templates/*.md`
+4. 完成后自动输出 `print-config`（三端可复制 MCP 配置片段）和 `doctor`（只读体检 JSON）
+
+> **注意**：`install.sh` **不会**自动修改 Codex、Antigravity 或 DeepSeek Harness 的宿主配置文件；请按输出的 `print-config` 片段手动完成接入。
+
+### 从 V1.0 升级模板与骨架资产
+
+```sh
+# 预览可安全升级的未修改原始资产
+./scripts/install.sh --dry-run --upgrade-templates
+
+# 执行升级（仅覆盖字节未改动的原始发布资产，保留用户手改文件并记录新 template_version）
+./scripts/install.sh --upgrade-templates
+```
+
+### 仅初始化工作区（不安装 bin 软链与 Skill）
 
 ```sh
 python3 -B -m memkb init
+# 或
 ./bin/memkb init
 ```
 
-状态根目录使用 `MEMKB_ROOT`，默认是 `~/.memkb`。Vault 首次使用 `MEMKB_VAULT`，默认是 `~/Documents/AgentKB`。两个目录必须物理分离。初始化会在 Vault 中准备本地 Git 仓库和 `.gitignore`，然后将 Vault 身份保存到状态目录的 `config.json`。同一个 Vault 可以重复初始化。要初始化另一个 Vault，请使用独立的状态目录。
+### 目录与绑定约束
 
-## 开发和测试
+- `MEMKB_ROOT`：状态根目录，默认 `~/.memkb`（存放 `config.json`、`preferences.sqlite`、`draft_state.sqlite`、`kb-index.sqlite`、`views/USER.md`）
+- `MEMKB_VAULT`：知识库根目录，默认 `~/Documents/AgentKB`
+- 两个目录必须物理分离、不得互相包含或与宿主配置目录重叠
+- 同一 Vault 可重复执行 `init`；如需管理另一套 Vault，请为 `MEMKB_ROOT` 指定独立目录
+
+---
+
+## 接入宿主与 Obsidian
+
+### 1. 生成三端 MCP 配置并体检
+
+```sh
+memkb print-config
+memkb doctor
+# 指定非默认 DSH 配置文件或 Cordis overlay
+memkb doctor --dsh-config /path/to/cordis.patch.yml
+```
+
+`print-config` 会输出已展开绝对路径的配置片段（请确保 `~/.local/bin` 在 `PATH` 中，或直接使用输出中的绝对路径）：
+- **Codex**：`codex mcp add` 命令与 `config.toml` `[mcp_servers.memkb]` 片段
+- **Antigravity（AGY）**：`~/.gemini/config/mcp_config.json` `mcpServers.memkb` 片段
+- **DeepSeek Harness（DSH）**：通用 `mcpServers` YAML 与原生 Cordis `cordis.patch.yml` `- insert:` 数组片段
+
+`doctor` 为**严格只读**检查，不会建库、写盘或触发懒同步，输出包括 Python / SQLite FTS5 `trigram`、命令入口、Skill、工作区绑定、Vault 与模板校验、`kit` 断链/孤儿资产巡检、三库健康状态与三端宿主配置诊断。
+
+### 2. Obsidian 知识库结构（V1.1）
+
+```text
+AgentKB/
+├── 00-inbox/        # Agent 新建草稿默认落盘目录（人工审核后迁入对应正式目录）
+├── 10-research/     # type: research
+├── 20-decisions/    # type: decision
+├── 30-playbooks/    # type: playbook
+├── 40-concepts/     # type: concept
+├── 50-kits/         # type: kit（复用模板说明卡，V1.1 新增）
+├── _assets/         # 受管附件目录（默认子目录 _assets/kits/，不进入索引）
+├── _templates/      # 5 类笔记模板骨架（Agent 写草稿时按当前模板动态校验 ## 章节）
+├── INDEX.md         # 主题地图
+└── 治理看板.base    # Obsidian Bases 看板视图（含待审草稿 / 缺元数据 / 已废弃 / 复用模板）
+```
+
+**V1.1 核心变化**：
+- **草稿正文结构守门**：`kb_write_draft` 动态读取当前 Vault `_templates/<doc_type>.md` 的必需 `##` 章节，拦截缺节、空节、占位符空壳和重复节（不强制 H1、不限制顺序、允许追加额外 `##` 节）；未保存的失败请求不占用 `request_id`。
+- **复用模板套件（`kit`）**：说明卡放 `50-kits/`，独立模板文件或子目录套件放 `_assets/`（如 `_assets/kits/`）；支持 `template_files`、`file_format`（声明/自动推断对比）与 `template_version`，读写均严格拦截路径越界与跳出 `_assets/` 的符号链接，草稿期允许占位路径，`doctor` 提供断链与孤儿附件只读巡检（仅被 `deprecated` 说明卡引用的附件单列为历史引用）。
+
+---
+
+## 常用命令速查
+
+### 10 个共享业务工具（CLI / MCP 行为一致）
+
+| 域 | MCP 工具名 | CLI 子命令 |
+| --- | --- | --- |
+| 偏好 | `pref_read` / `pref_upsert_direct` / `pref_revoke` | `memkb pref ...` |
+| 候选 | `candidate_append` / `candidate_list` / `candidate_adjudicate` | `memkb candidate ...` |
+| 知识 | `kb_map` / `kb_search` / `kb_read` / `kb_write_draft` | `memkb kb ...` |
+
+所有业务子命令均支持 `--arguments-json FILE` 或 `--arguments-json -`（UTF-8 JSON 对象，最大 4 MiB），避免长 Markdown 触发 shell 参数限制；查看具体参数使用 `memkb <域> <子命令> --help`。
+
+### 运维与服务命令
+
+```sh
+memkb mcp                                       # 启动 MCP stdio 服务
+memkb backup --out /path/to/backup-dir          # 在线备份两个持久库（preferences + draft_state）并生成 manifest.json
+memkb restore --from /path/to/manifest.json --confirm   # 崩溃安全恢复两库并推进 USER.md 序号
+memkb purge-pref --pref-id <ID> --confirm       # 彻底清理指定偏好及关联历史/候选/回执并执行维护
+memkb reindex                                   # 从 Vault 全量重建可删衍生索引 kb-index.sqlite
+memkb vault-snapshot                            # 显式提交当前 Vault 到本地 Git 仓库
+```
+
+---
+
+## 代码结构（扁平单包三层架构）
+
+```text
+memKB/
+├── bin/memkb                  # 轻量启动入口（支持软链解析真实路径，-I -B 隔离）
+├── scripts/install.sh         # 环境自检与安装/升级包装脚本
+├── assets/
+│   ├── skill/memory-kb/       # 跨 Codex / AGY / DSH 通用 Skill
+│   └── vault/                 # 默认 Vault 资产（INDEX.md、治理看板.base、5 类 _templates/）
+├── memkb/                     # 16 个扁平模块（严禁子包嵌套与 import 副作用）
+│   ├── __init__.py            # __version__ = "1.1.0", SCHEMA_VERSION = 1
+│   ├── __main__.py            # python3 -m memkb 入口
+│   ├── runtime.py             # 配置读写、路径护栏、错误码、目录锁、原子写盘
+│   ├── db.py                  # SQLite WAL/FK/事务/只读子进程快照/在线备份/InvalidSnapshot
+│   ├── pref_store.py          # 偏好域、候选箱、USER.md 刷新、purge 与自身诊断/快照校验
+│   ├── kb_parser.py           # 受限 YAML 解析、目录×状态判定、Markdown 章节与模板校验
+│   ├── kb_resources.py        # _templates/ 只读加载与 _assets/ 边界/kit 资产检查
+│   ├── kb_store.py            # Vault 扫描、地图、FTS5 trigram 索引、检索与实时读取
+│   ├── kb_draft.py            # 草稿持久幂等库、先占坑崩溃恢复、排他原子发布与自身校验
+│   ├── ops.py                 # 工作区初始化、安装升级、Git 快照与共享运维检查
+│   ├── ops_hosts.py           # 三端配置生成、TOML/JSON/YAML 解析与比对（兼容 Python 3.9+）
+│   ├── ops_doctor.py          # 严格只读诊断与 kit 引用/孤儿资产巡检
+│   ├── ops_recovery.py        # 在线备份、崩溃安全恢复与确认后偏好清理编排
+│   ├── contracts.py           # 10 工具统一 Schema、严格参数校验与分发
+│   ├── cli.py                 # CLI 参数解析与命令路由
+│   └── mcp_server.py          # 原生 JSON-RPC 2.0 stdio MCP 服务与双域故障隔离
+└── tests/                     # 零污染全隔离自动化测试（unittest，201 项）
+    ├── run_isolated.py        # 外层隔离运行器（强校验零失败、零错误、零跳过）
+    ├── helpers.py             # 临时 HOME/state/vault/bin/Skill/三端夹具
+    ├── test_boundaries.py     # AST 依赖规则 B1–B9、零私有耦合、契约与 kit 诊断基线
+    ├── test_pref.py           # 偏好、候选与清理测试
+    ├── test_kb.py             # 知识库解析、索引、草稿与恢复测试
+    ├── test_mcp.py            # MCP 协议矩阵、故障隔离与 CLI/MCP 一致性
+    ├── test_ops.py            # 工作区、资源交付、安装升级与宿主解析
+    ├── test_recovery.py       # 备份、恢复与崩溃中断测试
+    ├── test_perf.py           # AT-18 500 篇性能验收
+    └── test_v11.py            # V1.1 模板校验与 kit 复用模板验收
+```
+
+---
+
+## 开发与测试
 
 ```sh
 python3 -I -B tests/run_isolated.py
 ```
 
-测试为每个用例创建独立的临时 HOME、状态、Vault、bin、Skill 和三端配置夹具。代码按运行基座、核心业务与运维、统一接入三层组织于 `memkb/`。
+测试会在临时隔离目录中创建独立的 `HOME`、状态目录、Vault、`bin`、Skill 与三端配置夹具，不触碰真实用户环境，并强制校验**零失败、零错误、零跳过**。
 
-Story 1.1 提供基础初始化及相关隔离与路径检查。V1.0 正式验收由 A1 至 A7 分别记录，覆盖全量自动化、Obsidian GUI、Codex、Antigravity、DeepSeek Harness、备份恢复和真实环境前后比对。各项以对应验收清单和实际记录为准。
+- **模块边界约束**：`test_boundaries.py` 通过 AST 强制验证扁平单包、依赖图无环、`pref_store` 与 `kb_*` 严格隔离、`kb_store` 不反向依赖 `kb_draft`、核心模块不反向依赖运维/接入层、`ops` 不依赖 `ops_*`、零跨模块私有符号访问。
+- **AT-18 性能基线**（macOS APFS，500 篇 1–5 KiB 笔记）：首次检索 `<= 3s`、单篇修改后增量检索 `<= 300ms`、全量重建 `<= 3s`。
 
-## 历史原型
+---
 
-2026-12-21 的 M2 技术原型归档于 `archive/poc-m2-2026-12-21`（标签 `poc-m2-2026-12-21`）。评审记录见 [M2 实现评审 R1](../memKB/reviews/2026-12-21-memKB方案与M2实现评审-R1.md)。
+## 版本与历史
+
+- `v1.1.0`：模板 `##` 章节动态守门、`50-kits/` 复用模板套件支持、代码仓模块化边界重构（`ops` 拆分、`kb_resources` 抽离、零跨模块私有访问）
+- `v1.0.0-rc.1`：双引擎核心、三端 MCP 接入、备份恢复、偏好彻底清理与全量验收基线
+- 2026-12-21 M2 技术原型归档于分支 `archive/poc-m2-2026-12-21`（标签 `poc-m2-2026-12-21`）
