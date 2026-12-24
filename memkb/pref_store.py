@@ -324,13 +324,14 @@ def validate_pref_id(pref_id):
     _check_text("pref_id", pref_id)
 
 
-_DIAGNOSIS_TABLES = frozenset((
+_SNAPSHOT_TABLES = (
     "shared_preferences",
-    "preference_candidates",
     "preference_statement_history",
+    "preference_candidates",
     "idempotency_keys",
     "view_sync_meta",
-))
+)
+_DIAGNOSIS_TABLES = frozenset(_SNAPSHOT_TABLES)
 
 
 def diagnose_database(paths, state_lock) -> dict:
@@ -353,7 +354,7 @@ def diagnose_database(paths, state_lock) -> dict:
 
 
 def _check_value_types(connection):
-    for table in (*sorted(_DIAGNOSIS_TABLES), *sorted(_PURGE_TABLES)):
+    for table in (*_SNAPSHOT_TABLES, *sorted(_PURGE_TABLES)):
         checks = []
         for column, kind in connection.execute(
             "SELECT name, lower(type) FROM pragma_table_info(?) WHERE upper(type) IN ('INTEGER', 'TEXT')", (table,)
