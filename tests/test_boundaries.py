@@ -60,86 +60,226 @@ def _package_modules():
     return {path.stem: path for path in sorted(PACKAGE_ROOT.glob("*.py"))}
 
 
+ALLOWED_DUNDER_IMPORTS = frozenset(("__version__",))
+
+
+def _is_private_symbol(name):
+    if name in ALLOWED_DUNDER_IMPORTS:
+        return False
+    return name.startswith("_")
+
+
+def _dotted_name(node):
+    parts = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _resolve_dynamic_target(spec, modules, mod_name):
+    if not isinstance(spec, str):
+        return None
+    if spec.startswith("."):
+        target = spec.lstrip(".").split(".")[0]
+    elif spec.startswith("memkb."):
+        target = spec.split(".")[1]
+    else:
+        return None
+    if target in modules and target != "__init__" and target != mod_name:
+        return target
+    return None
+
+
+def _analyze_module_source(mod_name, source, modules):
+    tree = ast.parse(source, filename=f"{mod_name}.py")
+    deps = set()
+    private_accesses = set()
+
+    def _lookup_alias(env_stack, key):
+        for scope in reversed(env_stack):
+            if key in scope:
+                return scope[key]
+        return None
+
+    def _bind(env_stack, name, target):
+        env_stack[-1][name] = target
+
+    def _record_target(target):
+        if target in modules and target != "__init__" and target != mod_name:
+            deps.add(target)
+            return True
+        return False
+
+    def _visit_node(node, env_stack):
+        if isinstance(node, ast.ImportFrom):
+            if node.level == 1:
+                if node.module:
+                    target = node.module.split(".")[0]
+                    if _record_target(target):
+                        for alias in node.names:
+                            if _is_private_symbol(alias.name):
+                                private_accesses.add((mod_name, f"{target}.{alias.name}"))
+                            _bind(env_stack, alias.asname or alias.name, None)
+                    else:
+                        for alias in node.names:
+                            _bind(env_stack, alias.asname or alias.name, None)
+                else:
+                    for alias in node.names:
+                        if _record_target(alias.name):
+                            _bind(env_stack, alias.asname or alias.name, ("module", alias.name))
+                        else:
+                            _bind(env_stack, alias.asname or alias.name, None)
+            elif node.module == "importlib":
+                for alias in node.names:
+                    bound = ("import_module",) if alias.name == "import_module" else None
+                    _bind(env_stack, alias.asname or alias.name, bound)
+            elif node.module and node.module.startswith("memkb."):
+                target = node.module.split(".")[1]
+                if _record_target(target):
+                    for alias in node.names:
+                        if _is_private_symbol(alias.name):
+                            private_accesses.add((mod_name, f"{target}.{alias.name}"))
+                        _bind(env_stack, alias.asname or alias.name, None)
+                else:
+                    for alias in node.names:
+                        _bind(env_stack, alias.asname or alias.name, None)
+            elif node.module == "memkb":
+                for alias in node.names:
+                    if _record_target(alias.name):
+                        _bind(env_stack, alias.asname or alias.name, ("module", alias.name))
+                    else:
+                        _bind(env_stack, alias.asname or alias.name, None)
+            else:
+                for alias in node.names:
+                    _bind(env_stack, alias.asname or alias.name, None)
+            return
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    _bind(env_stack, alias.asname or "importlib", ("importlib",))
+                elif alias.name == "memkb":
+                    _bind(env_stack, alias.asname or "memkb", ("pkg",))
+                elif alias.name.startswith("memkb."):
+                    target = alias.name.split(".")[1]
+                    if _record_target(target):
+                        if alias.asname:
+                            _bind(env_stack, alias.asname, ("module", target))
+                        else:
+                            _bind(env_stack, f"memkb.{target}", ("module", target))
+                else:
+                    _bind(env_stack, alias.asname or alias.name.split(".")[0], None)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for dec in getattr(node, "decorator_list", ()):
+                _visit_node(dec, env_stack)
+            for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                _visit_node(default, env_stack)
+            new_scope = {}
+            for arg in (
+                *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                *([node.args.vararg] if node.args.vararg else []),
+                *([node.args.kwarg] if node.args.kwarg else []),
+            ):
+                new_scope[arg.arg] = None
+            env_stack.append(new_scope)
+            if isinstance(node, ast.Lambda):
+                _visit_node(node.body, env_stack)
+            else:
+                for stmt in node.body:
+                    _visit_node(stmt, env_stack)
+            env_stack.pop()
+            return
+
+        if isinstance(node, ast.Assign):
+            _visit_node(node.value, env_stack)
+            value_ref = None
+            if isinstance(node.value, ast.Name):
+                value_ref = _lookup_alias(env_stack, node.value.id)
+            elif isinstance(node.value, ast.Attribute):
+                dotted = _dotted_name(node.value)
+                if dotted is not None:
+                    value_ref = _lookup_alias(env_stack, dotted)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    _bind(env_stack, target.id, value_ref)
+                else:
+                    _visit_node(target, env_stack)
+            return
+
+        if isinstance(node, ast.Call):
+            is_dyn_import = False
+            if isinstance(node.func, ast.Name) and _lookup_alias(env_stack, node.func.id) == ("import_module",):
+                is_dyn_import = True
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+                if isinstance(node.func.value, ast.Name) and _lookup_alias(env_stack, node.func.value.id) == ("importlib",):
+                    is_dyn_import = True
+            if is_dyn_import and node.args:
+                for const in ast.walk(node.args[0]):
+                    if isinstance(const, ast.Constant):
+                        resolved = _resolve_dynamic_target(const.value, modules, mod_name)
+                        if resolved is not None:
+                            deps.add(resolved)
+            elif (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and _is_private_symbol(node.args[1].value)
+            ):
+                base_ref = None
+                if isinstance(node.args[0], ast.Name):
+                    base_ref = _lookup_alias(env_stack, node.args[0].id)
+                elif isinstance(node.args[0], ast.Attribute):
+                    dotted = _dotted_name(node.args[0])
+                    if dotted is not None:
+                        base_ref = _lookup_alias(env_stack, dotted)
+                if base_ref is not None and base_ref[0] == "module":
+                    private_accesses.add((mod_name, f"{base_ref[1]}.{node.args[1].value}"))
+            _visit_node(node.func, env_stack)
+            for arg in node.args:
+                _visit_node(arg, env_stack)
+            for kw in node.keywords:
+                _visit_node(kw.value, env_stack)
+            return
+
+        if isinstance(node, ast.Attribute):
+            if _is_private_symbol(node.attr):
+                owner = node.value
+                owner_ref = None
+                if isinstance(owner, ast.Name):
+                    owner_ref = _lookup_alias(env_stack, owner.id)
+                else:
+                    dotted = _dotted_name(owner)
+                    if dotted is not None:
+                        owner_ref = _lookup_alias(env_stack, dotted)
+                if owner_ref is not None and owner_ref[0] == "module":
+                    private_accesses.add((mod_name, f"{owner_ref[1]}.{node.attr}"))
+            _visit_node(node.value, env_stack)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _visit_node(child, env_stack)
+
+    _visit_node(tree, [{}])
+    return deps, private_accesses
+
+
 def _parse_module_graph():
     modules = _package_modules()
     graph = {}
     private_accesses = set()
-
     for mod_name, path in modules.items():
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        deps = set()
-        aliases = {}
-
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if node.level == 1:
-                    if node.module:
-                        target = node.module.split(".")[0]
-                        if target in modules and target != "__init__" and target != mod_name:
-                            deps.add(target)
-                        for alias in node.names:
-                            if (
-                                target in modules
-                                and target != "__init__"
-                                and target != mod_name
-                                and alias.name.startswith("_")
-                                and not alias.name.startswith("__")
-                            ):
-                                private_accesses.add((mod_name, f"{target}.{alias.name}"))
-                    else:
-                        for alias in node.names:
-                            if alias.name in modules and alias.name != "__init__" and alias.name != mod_name:
-                                deps.add(alias.name)
-                                aliases[alias.asname or alias.name] = alias.name
-                elif node.module and node.module.startswith("memkb."):
-                    target = node.module.split(".")[1]
-                    if target in modules and target != "__init__" and target != mod_name:
-                        deps.add(target)
-                    for alias in node.names:
-                        if (
-                            target in modules
-                            and target != "__init__"
-                            and target != mod_name
-                            and alias.name.startswith("_")
-                            and not alias.name.startswith("__")
-                        ):
-                            private_accesses.add((mod_name, f"{target}.{alias.name}"))
-                elif node.module == "memkb":
-                    for alias in node.names:
-                        if alias.name in modules and alias.name != "__init__" and alias.name != mod_name:
-                            deps.add(alias.name)
-                            aliases[alias.asname or alias.name] = alias.name
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("memkb."):
-                        target = alias.name.split(".")[1]
-                        if target in modules and target != "__init__" and target != mod_name:
-                            deps.add(target)
-                            aliases[alias.asname or alias.name] = target
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "import_module"
-                and node.args
-            ):
-                for const in ast.walk(node.args[0]):
-                    if isinstance(const, ast.Constant) and isinstance(const.value, str):
-                        if const.value.startswith("."):
-                            target = const.value.lstrip(".").split(".")[0]
-                            if target in modules and target != "__init__" and target != mod_name:
-                                deps.add(target)
-
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id in aliases
-                and node.attr.startswith("_")
-                and not node.attr.startswith("__")
-            ):
-                private_accesses.add((mod_name, f"{aliases[node.value.id]}.{node.attr}"))
-
+        deps, priv = _analyze_module_source(mod_name, path.read_text(encoding="utf-8"), modules)
         graph[mod_name] = deps
+        private_accesses.update(priv)
     return graph, private_accesses
 
 
@@ -223,6 +363,28 @@ class ModuleBoundaryTests(unittest.TestCase):
         stale = sorted(KNOWN_PRIVATE_ACCESSES - private_accesses)
         self.assertEqual([], unexpected, f"New cross-module private accesses: {unexpected}")
         self.assertEqual([], stale, f"Remove cleared entries from KNOWN_PRIVATE_ACCESSES: {stale}")
+
+    def test_boundary_checker_catches_common_bypass_patterns(self):
+        modules = {"__init__", "db", "ops", "mcp_server"}
+        cases = (
+            ("alias_import", "import memkb.db as d\nd._raw()\n", {"db"}, {("ops", "db._raw")}),
+            ("func_local", "def f():\n    from . import db as d\n    d._raw()\n", {"db"}, {("ops", "db._raw")}),
+            ("from_private", "from .db import _raw as run\n", {"db"}, {("ops", "db._raw")}),
+            ("dotted_attr", "import memkb.db\nmemkb.db._raw()\n", {"db"}, {("ops", "db._raw")}),
+            ("dunder_secret", "from .db import __secret\n", {"db"}, {("ops", "db.__secret")}),
+            ("dunder_version", "from . import __version__\n", set(), set()),
+            ("importlib_rel", "import importlib\nimportlib.import_module('.db', __package__)\n", {"db"}, set()),
+            ("importlib_abs", "from importlib import import_module\nimport_module('memkb.db')\n", {"db"}, set()),
+            ("importlib_alias", "from importlib import import_module as load\nload('.db')\n", {"db"}, set()),
+            ("getattr_priv", "from . import db as d\ngetattr(d, '_raw')()\n", {"db"}, {("ops", "db._raw")}),
+            ("var_alias", "from . import db\na = db\na._raw()\n", {"db"}, {("ops", "db._raw")}),
+            ("param_shadow", "from . import db as d\ndef f(d):\n    return d._raw()\n", {"db"}, set()),
+        )
+        for label, src, expected_deps, expected_priv in cases:
+            with self.subTest(case=label):
+                deps, priv = _analyze_module_source("ops", src, modules)
+                self.assertEqual(expected_deps, deps)
+                self.assertEqual(expected_priv, priv)
 
 
 class ContractBaselineTests(unittest.TestCase):
