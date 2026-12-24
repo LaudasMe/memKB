@@ -1010,14 +1010,67 @@ class InstallationTests(unittest.TestCase):
         _, fragments, _ = self.config_sections()
         generated = fragments["Codex"]
         self.assertEqual(["mcp"], ops_hosts._codex_server_legacy(generated)["args"])
-        for tail in ('[unclosed\n', '[unrelated]\nstray text\n', '[unrelated]\nnote = """unfinished\n'):
+        base_lines = len(generated.splitlines())
+        for tail, expected_line in (
+            ('[unclosed\n', base_lines + 1),
+            ('[unrelated]\nstray text\n', base_lines + 2),
+            ('[unrelated]\nnote = """unfinished\n', base_lines + 2),
+        ):
             with self.subTest(tail=tail):
                 ws.hosts["Codex"].write_text(generated + tail, encoding="utf-8")
                 before = snapshot_paths(ws.root)
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as raised:
                     ops_hosts._codex_server_legacy(generated + tail)
-                self.assertEqual("invalid", json.loads(self.cli("doctor"))["hosts"]["codex"]["status"])
+                self.assertEqual("invalid_toml", raised.exception.reason_code)
+                self.assertEqual(expected_line, raised.exception.line)
+                codex = json.loads(self.cli("doctor"))["hosts"]["codex"]
+                self.assertEqual("invalid", codex["status"])
+                self.assertEqual("invalid_toml", codex["reason_code"])
+                if sys.version_info < (3, 11):
+                    self.assertEqual(expected_line, codex["line"])
                 self.assertEqual(before, snapshot_paths(ws.root))
+
+    def test_legacy_toml_reports_unverified_with_line_and_redacted_details(self):
+        ws = self.fixture
+        self.assertEqual(0, self.install().returncode)
+        _, fragments, _ = self.config_sections()
+        generated = fragments["Codex"]
+        secret_key = "secret-marker-bracket"
+        secret_val = "super-secret-token-xyz"
+        content = generated + f'\n[section."name[{secret_key}]"]\ntoken = "{secret_val}"\n'
+        expected_line = len(generated.splitlines()) + 2
+        with self.assertRaises(ValueError) as raised:
+            ops_hosts._codex_server_legacy(content)
+        self.assertEqual("legacy_toml_unsupported", raised.exception.reason_code)
+        self.assertEqual("unverified", raised.exception.status)
+        self.assertEqual(expected_line, raised.exception.line)
+        self.assertNotIn(secret_key, str(raised.exception))
+        self.assertNotIn(secret_val, str(raised.exception))
+
+        ws.hosts["Codex"].write_text(content, encoding="utf-8")
+        res = ws.run([str(ws.entry), "doctor"])
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertNotIn(secret_key, res.stdout + res.stderr)
+        self.assertNotIn(secret_val, res.stdout + res.stderr)
+        self.assertNotIn("name[", res.stdout + res.stderr)
+        codex = json.loads(res.stdout)["hosts"]["codex"]
+        if sys.version_info < (3, 11):
+            self.assertEqual("unverified", codex["status"])
+            self.assertEqual("legacy_toml_unsupported", codex["reason_code"])
+            self.assertEqual(expected_line, codex["line"])
+        else:
+            self.assertEqual("configured", codex["status"])
+
+        # Non-UTF-8 and unreadable/oversized host configs produce fixed reason_codes.
+        ws.hosts["Codex"].write_bytes(b"\xff\xfeinvalid")
+        utf8_codex = json.loads(self.cli("doctor"))["hosts"]["codex"]
+        self.assertEqual("invalid", utf8_codex["status"])
+        self.assertEqual("invalid_utf8", utf8_codex["reason_code"])
+
+        ws.hosts["Codex"].write_bytes(b"a" * (4 * 1024 * 1024 + 1))
+        big_codex = json.loads(self.cli("doctor"))["hosts"]["codex"]
+        self.assertEqual("invalid", big_codex["status"])
+        self.assertEqual("read_failed", big_codex["reason_code"])
 
     def test_upgrade_preserves_edit_captured_between_plan_and_publication(self):
         ws = self.fixture

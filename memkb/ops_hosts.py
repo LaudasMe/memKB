@@ -90,27 +90,56 @@ def codex_server(text: str):
     return servers.get("memkb")
 
 
+_LEGACY_TOML_REASON = (
+    "Python 3.9/3.10 fallback TOML parser cannot parse this line; "
+    "rerun with Python 3.11+ to verify Codex configuration"
+)
+_INVALID_TOML_REASON = "host configuration contains invalid TOML syntax"
+_INVALID_CONFIG_REASON = "host configuration uses invalid or unsupported syntax"
+_READ_FAILED_REASON = "host configuration could not be read"
+_INVALID_UTF8_REASON = "host configuration is not valid UTF-8"
+
+
+class _HostConfigError(ValueError):
+    """Structured host configuration error safe to surface in doctor reports."""
+
+    def __init__(
+        self, reason_code: str, message: str, *, line: Optional[int] = None, status: str = "invalid",
+    ):
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.line = line
+        self.status = status
+
+
 def _codex_server_legacy(text: str):
     """Read direct memKB tables on Python 3.9/3.10 without a TOML dependency."""
     sections = {}
     fields = None
     multiline = None
-    for line in text.splitlines():
+    multiline_line = None
+    for lineno, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if multiline:
             if re.search(rf"(?<!\\){multiline}", line):
                 multiline = None
+                multiline_line = None
             continue
         if line.startswith("["):
             header = re.fullmatch(r"\[([^\[\]]+)\](?:\s*#.*)?", line)
             array_table = re.fullmatch(r"\[\[[^\[\]]+\]\](?:\s*#.*)?", line)
             if not header and not array_table:
-                raise ValueError("invalid or unsupported TOML table")
+                if ('"' in line or "'" in line) and re.fullmatch(r"\[+.+\]+(?:\s*#.*)?", line):
+                    raise _HostConfigError(
+                        "legacy_toml_unsupported", _LEGACY_TOML_REASON,
+                        line=lineno, status="unverified",
+                    )
+                raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=lineno)
             section = header[1].strip() if header else ""
             fields = None
             if section in ("mcp_servers.memkb", "mcp_servers.memkb.env"):
                 if section in sections:
-                    raise ValueError("duplicate memKB TOML table")
+                    raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=lineno)
                 fields = sections.setdefault(section, {})
             continue
         key, separator, value = line.partition("=")
@@ -118,19 +147,26 @@ def _codex_server_legacy(text: str):
         if not line or line.startswith("#"):
             continue
         if not separator or not key.strip() or not value or value.startswith("#"):
-            raise ValueError("invalid or unsupported TOML assignment")
+            raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=lineno)
         if value.startswith(('"""', "'''")) and value.count(value[:3]) == 1:
             if fields is not None and key.strip() in ("command", "args", "MEMKB_ROOT", "MEMKB_VAULT"):
-                raise ValueError("unsupported multiline TOML setting in memKB entry")
+                raise _HostConfigError(
+                    "legacy_toml_unsupported", _LEGACY_TOML_REASON,
+                    line=lineno, status="unverified",
+                )
             multiline = value[:3]
+            multiline_line = lineno
             continue
         key = key.strip()
         if fields is not None and key in ("command", "args", "enabled", "MEMKB_ROOT", "MEMKB_VAULT"):
             if key in fields:
-                raise ValueError("duplicate memKB TOML setting")
-            fields[key] = _toml_value(value)
+                raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=lineno)
+            try:
+                fields[key] = _toml_value(value)
+            except ValueError as error:
+                raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=lineno) from error
     if multiline:
-        raise ValueError("unterminated TOML multiline string")
+        raise _HostConfigError("invalid_toml", _INVALID_TOML_REASON, line=multiline_line)
     if not sections:
         return None
     server = sections.get("mcp_servers.memkb", {})
@@ -268,15 +304,28 @@ def check_host(path: Path, parser, expected: Optional[dict], defaults: dict) -> 
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError("host configuration is not a regular file")
+                raise _HostConfigError("read_failed", _READ_FAILED_REASON)
             raw = stream.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
-            raise ValueError("host configuration exceeds 4 MiB")
-        server = parser(raw.decode("utf-8"))
+            raise _HostConfigError("read_failed", _READ_FAILED_REASON)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise _HostConfigError("invalid_utf8", _INVALID_UTF8_REASON) from error
+        server = parser(text)
     except FileNotFoundError:
         return {**report, "status": "missing", "reason": "host configuration file is missing"}
-    except (OSError, ValueError, RecursionError):
-        return {**report, "status": "invalid", "reason": "host configuration is unreadable or uses unsupported syntax"}
+    except _HostConfigError as error:
+        details = {**report, "status": error.status, "reason_code": error.reason_code, "reason": str(error)}
+        if error.line is not None:
+            details["line"] = error.line
+        return details
+    except OSError:
+        return {**report, "status": "invalid", "reason_code": "read_failed", "reason": _READ_FAILED_REASON}
+    except (ValueError, RecursionError):
+        code = "invalid_toml" if parser is codex_server else "invalid_config"
+        reason = _INVALID_TOML_REASON if parser is codex_server else _INVALID_CONFIG_REASON
+        return {**report, "status": "invalid", "reason_code": code, "reason": reason}
     if server is None:
         return {**report, "status": "pending", "reason": "memKB server entry is missing"}
     if not isinstance(server, dict):
