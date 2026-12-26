@@ -1,20 +1,24 @@
-"""Read-only workspace, Vault, template, kit asset and host diagnostics."""
+"""Read-only workspace, Vault, template, asset, tool and host diagnostics."""
 
 import os
 import re
 import sqlite3
+import stat
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Iterator, Optional
 
 from . import db, kb_draft, kb_resources, kb_store, pref_store, usage_stats
 from .kb_parser import (
     FORMAL_DIRECTORIES,
+    INBOX,
     KIT_ASSETS_DIR,
     KNOWLEDGE_DIRECTORIES,
+    Note,
     TEMPLATES_DIR,
+    VISIBLE_STATUSES,
     parse_frontmatter,
 )
 from .ops import (
@@ -198,18 +202,22 @@ class _KitScanState:
     historical: _AssetReferences = field(default_factory=_AssetReferences)
 
 
-def _record_walk_error(state: _KitScanState, error: OSError, *, fallback: str) -> None:
-    state.orphan_scan_incomplete = True
+def _walk_error_issue(paths: RuntimePaths, error: OSError, *, fallback: str) -> dict:
     failed = getattr(error, "filename", None) or ""
     try:
-        rel_failed = Path(failed).relative_to(state.paths.vault_root).as_posix() if failed else fallback
+        rel_failed = Path(failed).relative_to(paths.vault_root).as_posix() if failed else fallback
     except ValueError:
         rel_failed = fallback
-    state.unreadable_notes.append({
+    return {
         "rel_path": rel_failed,
         "code": "VAULT_UNAVAILABLE",
         "message": str(error),
-    })
+    }
+
+
+def _record_orphan_walk_error(state: _KitScanState, error: OSError) -> None:
+    state.orphan_scan_incomplete = True
+    state.unreadable_notes.append(_walk_error_issue(state.paths, error, fallback=KIT_ASSETS_DIR))
 
 
 def _record_reference_inodes(state: _KitScanState, asset: dict, *, is_historical: bool) -> None:
@@ -239,32 +247,50 @@ def _record_reference_inodes(state: _KitScanState, asset: dict, *, is_historical
         parent = parent.parent
 
 
-def _iter_diagnostic_notes(state: _KitScanState):
-    vault_root = state.paths.vault_root
+def _walk_note_directories(paths: RuntimePaths, top_dir: str, unreadable_notes: list):
+    def onerror(error: OSError) -> None:
+        unreadable_notes.append(_walk_error_issue(paths, error, fallback=top_dir))
+
+    try:
+        yield from os.walk(paths.vault_root / top_dir, followlinks=False, onerror=onerror)
+    except OSError as error:
+        onerror(error)
+
+
+def _iter_diagnostic_notes(paths: RuntimePaths, unreadable_notes: list) -> Iterator[Note]:
+    vault_root = paths.vault_root
     for top_dir in KNOWLEDGE_DIRECTORIES:
         top_path = vault_root / top_dir
-        if not os.path.lexists(top_path):
+        try:
+            top_mode = top_path.lstat().st_mode
+        except FileNotFoundError:
             continue
-        if top_path.is_symlink():
-            state.orphan_scan_incomplete = True
-            state.unreadable_notes.append({
+        except OSError as error:
+            unreadable_notes.append(_walk_error_issue(paths, error, fallback=top_dir))
+            continue
+        if stat.S_ISLNK(top_mode):
+            unreadable_notes.append({
                 "rel_path": top_dir,
                 "code": "PATH_BOUNDARY_VIOLATION",
                 "message": "Knowledge directory is a symbolic link",
             })
             continue
-        if not top_path.is_dir():
+        if not stat.S_ISDIR(top_mode):
             continue
-        for dirpath, dirnames, filenames in os.walk(
-            top_path, followlinks=False, onerror=lambda err, fb=top_dir: _record_walk_error(state, err, fallback=fb),
-        ):
+
+        for dirpath, dirnames, filenames in _walk_note_directories(paths, top_dir, unreadable_notes):
             dirnames.sort()
             filenames.sort()
             for dirname in list(dirnames):
                 child_dir = Path(dirpath) / dirname
-                if child_dir.is_symlink():
-                    state.orphan_scan_incomplete = True
-                    state.unreadable_notes.append({
+                try:
+                    is_symlink = child_dir.is_symlink()
+                except OSError as error:
+                    unreadable_notes.append(_walk_error_issue(paths, error, fallback=top_dir))
+                    dirnames.remove(dirname)
+                    continue
+                if is_symlink:
+                    unreadable_notes.append({
                         "rel_path": child_dir.relative_to(vault_root).as_posix(),
                         "code": "PATH_BOUNDARY_VIOLATION",
                         "message": "Skipped symbolic link directory",
@@ -275,19 +301,24 @@ def _iter_diagnostic_notes(state: _KitScanState):
                     continue
                 rel_path = (Path(dirpath) / filename).relative_to(vault_root).as_posix()
                 try:
-                    entry = kb_store.read_note(state.paths, rel_path)
+                    entry = kb_store.read_note(paths, rel_path)
                 except (MemKBError, OSError, UnicodeError) as error:
-                    state.orphan_scan_incomplete = True
-                    state.unreadable_notes.append({
+                    unreadable_notes.append({
                         "rel_path": rel_path,
                         "code": getattr(error, "code", "VAULT_UNAVAILABLE"),
                         "message": str(error),
                     })
                     continue
+                except Exception:
+                    unreadable_notes.append({
+                        "rel_path": rel_path,
+                        "code": "VAULT_UNAVAILABLE",
+                        "message": "Note could not be read or parsed",
+                    })
+                    continue
                 note = entry.note
                 if not entry.is_utf8 or note.parse_error:
-                    state.orphan_scan_incomplete = True
-                    state.unreadable_notes.append({
+                    unreadable_notes.append({
                         "rel_path": rel_path,
                         "code": "YAML_PARSE_ERROR" if note.parse_error else "VAULT_UNAVAILABLE",
                         "message": note.parse_error or "Note is not valid UTF-8",
@@ -296,9 +327,16 @@ def _iter_diagnostic_notes(state: _KitScanState):
                 yield note
 
 
-def _record_kit_issues(state: _KitScanState, note) -> None:
-    is_kit = note.doc_type == "kit" or note.raw_type == "kit" or note.rel_path.startswith("50-kits/")
-    if not is_kit:
+def _is_kit_note(note: Note) -> bool:
+    return note.doc_type == "kit" or note.raw_type == "kit" or note.rel_path.startswith("50-kits/")
+
+
+def _has_tool_entrypoint(note: Note) -> bool:
+    return note.tool_entrypoint is not None or note.tool_entrypoint_error is not None
+
+
+def _record_kit_issues(state: _KitScanState, note: Note) -> None:
+    if not _is_kit_note(note):
         return
     if "INVALID_TEMPLATE_FILES" in note.anomalies or "INVALID_KIT_METADATA" in note.anomalies:
         state.invalid_kit_metadata.append({
@@ -362,11 +400,6 @@ def _record_kit_issues(state: _KitScanState, note) -> None:
                 "blocked_asset_count": inspection["blocked_asset_count"],
                 "missing_assets": missing_assets,
             })
-
-
-def _collect_kit_references(state: _KitScanState) -> None:
-    for note in _iter_diagnostic_notes(state):
-        _record_kit_issues(state, note)
 
 
 def _under_any(rel_item: str, refs: set) -> bool:
@@ -511,7 +544,7 @@ def _scan_orphan_assets(state: _KitScanState) -> tuple:
         elif state.kits_real.is_dir():
             for dirpath, dirnames, filenames in os.walk(
                 state.kits_real, followlinks=False,
-                onerror=lambda err: _record_walk_error(state, err, fallback=KIT_ASSETS_DIR),
+                onerror=lambda err: _record_orphan_walk_error(state, err),
             ):
                 dirnames.sort()
                 filenames.sort()
@@ -560,14 +593,109 @@ def _build_kit_report(state: _KitScanState, historical_only_assets: list, orphan
     return result
 
 
-def _check_kit_assets(paths: RuntimePaths) -> dict:
+def _check_kit_assets(
+    paths: RuntimePaths, notes: Optional[Iterable[Note]] = None, unreadable_notes: Iterable[dict] = (),
+) -> dict:
     assets_real, kits_real, assets_ok = kb_resources.resolve_assets_root(paths.vault_root)
     state = _KitScanState(
         paths=paths, assets_real=assets_real, kits_real=kits_real, assets_ok=assets_ok,
+        unreadable_notes=list(unreadable_notes),
     )
-    _collect_kit_references(state)
+    if notes is None:
+        notes = _iter_diagnostic_notes(paths, state.unreadable_notes)
+    for note in notes:
+        _record_kit_issues(state, note)
+    if state.unreadable_notes:
+        state.orphan_scan_incomplete = True
     historical_only_assets, orphan_assets = _scan_orphan_assets(state)
     return _build_kit_report(state, historical_only_assets, orphan_assets)
+
+
+_TOOL_ENTRYPOINT_ISSUES = {
+    "invalid": ("warn", "TOOL_ENTRYPOINT_INVALID"),
+    "missing": ("error", "TOOL_ENTRYPOINT_NOT_FOUND"),
+    "unavailable": ("error", "TOOL_ENTRYPOINT_UNAVAILABLE"),
+    "unconfigured": ("warn", "TOOLS_ROOT_NOT_CONFIGURED"),
+}
+
+
+def _check_playbook_tools(paths: RuntimePaths, notes: Iterable[Note], scan_incomplete: bool) -> dict:
+    issues = []
+    unconfigured_formal = set()
+    try:
+        root_check = kb_resources.inspect_tools_root(paths)
+    except Exception:
+        root_check = {
+            "status": "unavailable", "reason": "root_inaccessible",
+            "warning": "TOOLS_ROOT_UNAVAILABLE", "resolved_root": None,
+        }
+    root_unavailable = root_check["status"] == "unavailable"
+    if paths.tools_root_config_invalid:
+        issues.append({"severity": "error", "code": "TOOLS_ROOT_CONFIG_INVALID"})
+
+    for note in notes:
+        if not _has_tool_entrypoint(note):
+            continue
+        try:
+            result = kb_resources.inspect_tool_entrypoint(
+                paths, note.tool_entrypoint, note.tool_entrypoint_error, root_check=root_check,
+            )
+            status = result["tool_status"]
+            if status == "unavailable" and result["reason"] in ("root_boundary_violation", "root_inaccessible"):
+                root_unavailable = True
+                continue
+            if status == "found":
+                continue
+
+            is_historical = note.effective_status == "deprecated"
+            is_draft = note.effective_status == "draft" or note.rel_path.startswith(f"{INBOX}/")
+            is_formal = note.rel_path.startswith("30-playbooks/") and note.effective_status in VISIBLE_STATUSES
+            if status == "blocked":
+                severity = "info" if is_historical else "error"
+                code = "TOOL_ENTRYPOINT_BOUNDARY_VIOLATION"
+            elif is_historical or not (is_formal or is_draft):
+                continue
+            elif status == "unconfigured" and is_formal:
+                unconfigured_formal.add(note.rel_path)
+                continue
+            else:
+                severity, code = _TOOL_ENTRYPOINT_ISSUES[status]
+                if is_draft:
+                    severity = "info"
+            issues.append({"severity": severity, "code": code, "rel_path": note.rel_path})
+        except Exception:
+            # Keep checking other notes without publishing exception details.
+            scan_incomplete = True
+
+    if root_unavailable:
+        issues.insert(0, {"severity": "error", "code": "TOOLS_ROOT_UNAVAILABLE"})
+    if unconfigured_formal:
+        issues.append({
+            "severity": "warn", "code": "TOOLS_ROOT_NOT_CONFIGURED", "rel_paths": sorted(unconfigured_formal),
+        })
+    if scan_incomplete:
+        issues.append({"severity": "warn", "code": "PLAYBOOK_TOOLS_SCAN_INCOMPLETE"})
+
+    return {
+        "status": "attention" if any(issue["severity"] != "info" for issue in issues) else "ready",
+        "issues": issues,
+        "scan_incomplete": scan_incomplete,
+    }
+
+
+def _check_note_resources(paths: RuntimePaths) -> tuple[dict, dict]:
+    notes = []
+    unreadable_notes = []
+    scan_failure = run_checked(
+        notes.extend,
+        (
+            note for note in _iter_diagnostic_notes(paths, unreadable_notes)
+            if _is_kit_note(note) or _has_tool_entrypoint(note)
+        ),
+    )
+    kit_assets = scan_failure or run_checked(_check_kit_assets, paths, notes, unreadable_notes)
+    playbook_tools = _check_playbook_tools(paths, notes, bool(scan_failure or unreadable_notes))
+    return kit_assets, playbook_tools
 
 
 def _check_entry(entry: Path) -> dict:
@@ -644,10 +772,15 @@ def doctor(*, dsh_config=None) -> dict:
         }
         report["vault"] = run_checked(_check_vault, paths)
         report["vault_templates"] = run_checked(_check_vault_templates, paths)
-        report["kit_assets"] = run_checked(_check_kit_assets, paths)
+        report["kit_assets"], report["playbook_tools"] = _check_note_resources(paths)
         report["databases"] = run_checked(_check_workspace_databases, paths)
     else:
         report["workspace"] = paths
+        report["playbook_tools"] = {
+            "status": "attention",
+            "issues": [{"severity": "warn", "code": "PLAYBOOK_TOOLS_SCAN_INCOMPLETE"}],
+            "scan_incomplete": True,
+        }
     parsers = {"codex": codex_server, "agy": agy_server, "dsh": dsh_server}
     report["hosts"] = {
         name: check_host(path, parsers[name], expected, defaults)

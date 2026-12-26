@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -38,6 +38,8 @@ from .runtime import (
     publish_workspace_config,
     resolve_child_path,
     resolve_runtime_paths,
+    same_path,
+    validate_tools_root,
 )
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -183,27 +185,87 @@ def _init_git(vault: Path) -> None:
         raise MemKBError("GIT_INIT_FAILED", f"Git initialization failed: {error}") from error
 
 
-def init_workspace() -> WorkspaceConfig:
+def init_workspace(*, tools_root: Optional[str] = None) -> WorkspaceConfig:
     """Initialize a local workspace or reuse its existing Vault binding."""
     try:
         paths = resolve_runtime_paths()
+        if tools_root is not None:
+            validate_tools_root(tools_root, state_root=paths.state_root, vault_root=paths.vault_root)
         _preflight(paths)
         paths.state_root.mkdir(parents=True, exist_ok=True)
 
         with lock_directory(paths.state_root) as state_lock:
             # A competing init may have bound the state while we waited.
             paths = resolve_runtime_paths(state_lock=state_lock)
+            validated_tools_root = None
+            if tools_root is not None:
+                validated_tools_root = validate_tools_root(
+                    tools_root, state_root=paths.state_root, vault_root=paths.vault_root
+                )
             _preflight(paths)
-            return _initialize_workspace(paths)
+            return _initialize_workspace(paths, tools_root=validated_tools_root)
     except (OSError, UnicodeError) as error:
         raise MemKBError("INIT_FAILED", f"Workspace initialization failed: {error}") from error
 
 
-def _initialize_workspace(paths: RuntimePaths) -> WorkspaceConfig:
+def _prepare_tools_root_update(paths: RuntimePaths, tools_root: Path) -> Optional[dict]:
+    try:
+        contents = regular_contents(paths.state_root / "config.json")
+    except MemKBError as error:
+        if error.code != "PATH_BOUNDARY_VIOLATION":
+            raise
+        raise MemKBError(error.code, "Workspace configuration path is unsafe") from None
+    except OSError:
+        raise MemKBError("INIT_FAILED", "Could not read workspace configuration") from None
+    if contents is None:
+        raise MemKBError("CONFIG_CONFLICT", "Workspace binding changed during initialization")
+    try:
+        data = json.loads(contents)
+    except (ValueError, RecursionError):
+        raise MemKBError("INVALID_CONFIG", "Invalid workspace configuration") from None
+    if not isinstance(data, dict):
+        raise MemKBError("INVALID_CONFIG", "Invalid workspace configuration")
+
+    existing = data.get("tools_root")
+    if existing is None:
+        data["tools_root"] = str(tools_root)
+        return data
+    try:
+        bound_root = validate_tools_root(existing, state_root=paths.state_root, vault_root=paths.vault_root)
+    except MemKBError:
+        raise MemKBError("CONFIG_CONFLICT", "Workspace already has an invalid tools_root configured") from None
+    if not same_path(bound_root, tools_root):
+        raise MemKBError("CONFIG_CONFLICT", "Workspace is already bound to a different tools_root")
+    return None
+
+
+def _initialize_workspace(paths: RuntimePaths, *, tools_root: Optional[Path] = None) -> WorkspaceConfig:
+    config = paths.config
+    config_update = None
+    if config is not None and tools_root is not None:
+        config_update = _prepare_tools_root_update(paths, tools_root)
+
     paths.vault_root.mkdir(parents=True, exist_ok=True)
     _init_git(paths.vault_root)
     _init_vault_files(paths.vault_root)
-    return paths.config if paths.config is not None else publish_workspace_config(paths)
+    if tools_root is None:
+        return config if config is not None else publish_workspace_config(paths)
+    if config is not None and config_update is None:
+        return config
+
+    try:
+        if config is None:
+            return publish_workspace_config(paths, tools_root=str(tools_root))
+        atomic_replace_text(
+            paths.state_root, "config.json", json.dumps(config_update, ensure_ascii=False, indent=2) + "\n"
+        )
+    except MemKBError as error:
+        if error.code != "PATH_BOUNDARY_VIOLATION":
+            raise
+        raise MemKBError(error.code, "Workspace configuration path is unsafe") from None
+    except (OSError, UnicodeError):
+        raise MemKBError("INIT_FAILED", "Could not write workspace configuration") from None
+    return replace(config, tools_root=config_update["tools_root"])
 
 
 # Exact bytes from the published V1.0.0 skeleton (f44f201).

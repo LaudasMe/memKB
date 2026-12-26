@@ -41,7 +41,7 @@ from .runtime import (
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
 _UNVERIFIED_DRAFT_ID = re.compile(
-    rb"""(?:id|"id"|'id'):[ 	]*['"]?(kb-[0-9]{8}-[0-9a-f]{6})(?:['" 	#]|$)"""
+    rb"""(?:id|"id"|'id')[ \t]*:[ 	]*['"]?(kb-[0-9]{8}-[0-9a-f]{6})(?:['" 	#]|$)"""
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -56,6 +56,7 @@ class ScannedNote:
     is_utf8: bool = True
     unverified_ids: Tuple[str, ...] = ()
     ctime_ns: int = 0
+    device: int = 0
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,7 @@ def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = N
     note = classify_note(relative.as_posix(), parsed, mtime_ns=info.st_mtime_ns)
     return ScannedNote(
         note, info.st_ino, info.st_mtime_ns, info.st_size, sha256(data).hexdigest(), is_utf8,
-        _unverified_draft_ids(data) if parsed.parse_error else (), ctime_ns=info.st_ctime_ns,
+        _unverified_draft_ids(data) if parsed.parse_error else (), ctime_ns=info.st_ctime_ns, device=info.st_dev,
     )
 
 
@@ -823,7 +824,10 @@ def _kit_result_extras(paths: RuntimePaths, note: Note, *, list_entries: bool) -
     return extras
 
 
-def _note_result(note, successors, *, paths: Optional[RuntimePaths] = None, list_entries: bool = False):
+def _note_result(
+    note, successors, *, paths: Optional[RuntimePaths] = None,
+    list_entries: bool = False, include_tool_hint: bool = False,
+):
     replacement = None
     if note.effective_status == "deprecated" and note.doc_id and not note.has_duplicate_id:
         successor = successors.get(note.doc_id)
@@ -840,6 +844,8 @@ def _note_result(note, successors, *, paths: Optional[RuntimePaths] = None, list
     }
     if paths is not None and note.doc_type == "kit":
         result.update(_kit_result_extras(paths, note, list_entries=list_entries))
+    if include_tool_hint and note.doc_type == "playbook" and note.tool_entrypoint:
+        result["has_tool"] = True
     return result
 
 
@@ -874,7 +880,7 @@ def kb_search(
         for row in connection.execute(statement, parameters):
             note = by_path[row["rel_path"]]
             if required_tags.issubset(note.tags):
-                result.append(_note_result(note, successors, paths=resolved_paths, list_entries=False))
+                result.append(_note_result(note, successors, paths=resolved_paths, include_tool_hint=True))
                 if len(result) == limit:
                     break
     return {"results": result}
@@ -1006,6 +1012,17 @@ def kb_read(
                 "INVALID_ARGUMENT", f"Section {section!r} was not found", available_headings=headings,
             )
         result.update(section=section.strip(), sections=matches)
+
+    if current.doc_type == "playbook" and (current.tool_entrypoint or current.tool_entrypoint_error):
+        inspection = kb_resources.inspect_tool_entrypoint(
+            paths, current.tool_entrypoint, current.tool_entrypoint_error,
+        )
+        result["tool_status"] = inspection["tool_status"]
+        if inspection["resolved_tool"] is not None:
+            result["resolved_tool"] = inspection["resolved_tool"]
+        warnings = list(result.get("warnings", []))
+        warnings.extend(inspection["warnings"])
+        result["warnings"] = warnings
 
     if not snapshot.missing_directories:
         # The index connection and sync lock have closed. Usage accounting is best effort.

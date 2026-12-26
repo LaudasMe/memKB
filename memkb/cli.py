@@ -74,7 +74,11 @@ def _positive_integer(value):
 def main(argv: Optional[Sequence[str]] = None, *, as_of_utc: Optional[datetime] = None) -> int:
     parser = _ArgumentParser(prog="memkb")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init", help="initialize the local state and Vault")
+    init_parser = commands.add_parser("init", help="initialize the local state and Vault")
+    init_parser.add_argument(
+        "--tools-root", default=None, metavar="DIR",
+        help="optional absolute path to a controlled external tools root directory",
+    )
     commands.add_parser("print-config", help="print copyable MCP settings for the three hosts")
     doctor = commands.add_parser("doctor", help="inspect local and host health without writes")
     doctor.add_argument("--dsh-config", metavar="FILE", help="inspect an explicit DSH profile or overlay")
@@ -107,7 +111,7 @@ def main(argv: Optional[Sequence[str]] = None, *, as_of_utc: Optional[datetime] 
 
     try:
         if command == "init":
-            config = ops.init_workspace()
+            config = ops.init_workspace(tools_root=arguments["tools_root"])
             print(f"Vault ready: {config.vault_path} ({config.vault_id})")
             print(ops_hosts.print_config())
         elif command == "print-config":

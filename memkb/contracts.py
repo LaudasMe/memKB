@@ -172,6 +172,10 @@ TOOLS = {
                 "Optional user-maintained business version for doc_type='kit' (leave unset if unknown). "
                 "Forbidden for other doc_types."
             ),
+            "tool_entrypoint": _string(
+                "Optional relative path to a single regular tool file under tools_root. "
+                "Only allowed when doc_type='playbook'."
+            ),
         }, ("request_id", "title", "doc_type", "summary", "body_md", "tags")),
     )
 }

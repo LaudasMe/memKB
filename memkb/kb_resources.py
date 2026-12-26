@@ -1,8 +1,10 @@
-"""Read-only access to Vault templates and reusable kit assets with boundary checks."""
+"""Read-only boundary checks for Vault resources and external tools."""
 
 import errno
 import os
 import stat
+import sys
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional, Tuple
@@ -16,6 +18,7 @@ from .kb_parser import (
     infer_file_format,
     parse_frontmatter,
     validate_kit_asset_rel_path,
+    validate_tool_entrypoint_rel_path,
 )
 from .runtime import (
     MemKBError,
@@ -24,6 +27,7 @@ from .runtime import (
     real_path,
     resolve_vault_path,
     same_path,
+    validate_tools_root,
 )
 
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -35,6 +39,288 @@ def _is_within_or_same(root: Path, candidate: Path) -> bool:
 
 def _is_strictly_within(root: Path, candidate: Path) -> bool:
     return not same_path(root, candidate) and contains_path(root, candidate)
+
+
+def inspect_tools_root(paths: RuntimePaths) -> dict:
+    """Check that the configured external root can be opened as a directory."""
+    reason = paths.tools_root_error
+    if paths.tools_root is None and reason is None:
+        return {
+            "status": "unconfigured",
+            "reason": "unconfigured",
+            "warning": "TOOLS_ROOT_NOT_CONFIGURED",
+            "resolved_root": None,
+        }
+
+    if reason is None:
+        try:
+            resolved_root = validate_tools_root(
+                str(paths.tools_root), state_root=paths.state_root, vault_root=paths.vault_root,
+            )
+            fd = os.open(resolved_root, _DIRECTORY_FLAGS)
+            try:
+                root_info = os.fstat(fd)
+            finally:
+                os.close(fd)
+        except MemKBError as error:
+            reason = error.details.get("reason")
+        except (OSError, RuntimeError, ValueError):
+            reason = "root_inaccessible"
+        else:
+            if stat.S_ISDIR(root_info.st_mode):
+                return {
+                    "status": "ready", "reason": None, "warning": None,
+                    "resolved_root": resolved_root,
+                    "root_identity": (root_info.st_dev, root_info.st_ino),
+                }
+
+    if reason in ("invalid_syntax", "root_boundary_violation"):
+        reason = "root_boundary_violation"
+    else:
+        reason = "root_inaccessible"
+    return {
+        "status": "unavailable",
+        "reason": reason,
+        "warning": "TOOLS_ROOT_UNAVAILABLE",
+        "resolved_root": None,
+    }
+
+
+def _absolute_tool_target_parts(root: Path, target: str) -> Optional[list[str]]:
+    """Strip an absolute link target's root prefix without following outside links."""
+    parts = target.split("/")
+    anchor = Path(root.anchor)
+    prefixes = {*root.parents, root}
+    current = anchor
+    for index, part in enumerate(parts):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            current = current.parent
+            continue
+
+        candidate = current / part
+        if candidate not in prefixes:
+            # Darwin exposes /etc, /tmp and /var as direct aliases under /private.
+            # Check the immediate link so realpath cannot hide an outside hop.
+            alias_target = anchor / "private" / part
+            if (
+                sys.platform != "darwin" or current != anchor
+                or part not in ("etc", "tmp", "var") or alias_target not in prefixes
+            ):
+                return None
+            try:
+                if current / os.readlink(candidate) != alias_target:
+                    return None
+            except OSError as error:
+                if error.errno in (errno.ENOENT, errno.EINVAL):
+                    return None
+                raise
+            candidate = alias_target
+
+        if candidate == root:
+            return parts[index + 1:]
+        current = candidate
+    return None
+
+
+def _open_tool_root(root: Path, stack: ExitStack):
+    """Open the canonical root and retain the directory chain for revalidation."""
+    anchor_fd = os.open(root.anchor, _DIRECTORY_FLAGS)
+    stack.callback(os.close, anchor_fd)
+    directories = []
+    descriptor = anchor_fd
+    for part in root.parts[1:]:
+        descriptor = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+        stack.callback(os.close, descriptor)
+        directories.append((part, descriptor))
+    return anchor_fd, directories, descriptor, os.fstat(descriptor)
+
+
+def _verify_tool_directories(parent_fd: int, directories: list) -> None:
+    for name, descriptor in directories:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or not os.path.samestat(info, os.fstat(descriptor)):
+            raise OSError(errno.ESTALE, "Tool directory changed during inspection")
+        parent_fd = descriptor
+
+
+def _close_tool_directories(directories: list) -> None:
+    with ExitStack() as stack:
+        for _, descriptor in directories:
+            stack.callback(os.close, descriptor)
+        directories.clear()
+
+
+class _MissingToolTarget(Exception):
+    """The path walk observed a missing component."""
+
+
+def _resolve_tool_target(
+    root: Path, entrypoint: str, anchor_fd: int, root_directories: list, root_fd: int, root_stat: os.stat_result,
+    *, stack: ExitStack,
+) -> Optional[Tuple[Path, int]]:
+    """Walk each component and link hop, returning None for a boundary violation."""
+    pending = deque(entrypoint.split("/"))
+    directories = []
+    final = None
+    missing_depth = 0
+    ever_missing = False
+    link_count = 0
+    stack.callback(_close_tool_directories, directories)
+    while pending:
+        part = pending.popleft()
+        if part is None:
+            # A link destination must be strictly inside the root.
+            if not directories and not missing_depth and final is None:
+                return None
+            continue
+        if final is not None:
+            raise NotADirectoryError(errno.ENOTDIR, "Tool path parent is not a directory")
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if missing_depth:
+                missing_depth -= 1
+            elif directories:
+                os.close(directories.pop()[1])
+            else:
+                return None
+            continue
+        if missing_depth:
+            missing_depth += 1
+            continue
+
+        parent_fd = directories[-1][1] if directories else root_fd
+        try:
+            info = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            missing_depth += 1
+            ever_missing = True
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            has_remaining = any(component not in (None, "", ".") for component in pending)
+            if not has_remaining:
+                final = part, info
+                break
+            try:
+                fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                raise OSError(errno.ESTALE, "Tool directory changed during inspection") from None
+            directories.append((part, fd))
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise OSError(errno.ESTALE, "Tool directory changed during inspection")
+            continue
+        if not stat.S_ISLNK(info.st_mode):
+            final = part, info
+            continue
+
+        link_count += 1
+        if link_count > 40:
+            raise OSError(errno.ELOOP, "Too many symbolic links in tool path")
+        try:
+            target = os.readlink(part, dir_fd=parent_fd)
+        except FileNotFoundError:
+            raise OSError(errno.ESTALE, "Tool link changed during inspection") from None
+        if target.startswith("/"):
+            target_parts = _absolute_tool_target_parts(root, target)
+            if target_parts is None:
+                return None
+            _close_tool_directories(directories)
+        else:
+            target_parts = target.split("/")
+        pending.appendleft(None)
+        pending.extendleft(reversed(target_parts))
+
+    if ever_missing:
+        raise _MissingToolTarget
+    target_path = root.joinpath(*(name for name, _ in directories))
+    if final is None:
+        return target_path, stat.S_IFDIR
+    final_name, final_stat = final
+    if stat.S_ISREG(final_stat.st_mode):
+        # Held descriptors can outlive a rename. Check the names before
+        # reporting a path another process will use.
+        try:
+            final_now = os.stat(final_name, dir_fd=parent_fd, follow_symlinks=False)
+            _verify_tool_directories(anchor_fd, root_directories)
+            _verify_tool_directories(root_fd, directories)
+            root_now = os.lstat(root)
+        except FileNotFoundError:
+            raise OSError(errno.ESTALE, "Tool path changed during inspection") from None
+        if (
+            not stat.S_ISDIR(root_now.st_mode) or not os.path.samestat(root_stat, root_now)
+            or not stat.S_ISREG(final_now.st_mode) or not os.path.samestat(final_stat, final_now)
+        ):
+            raise OSError(errno.ESTALE, "Tool path changed during inspection")
+    return target_path / final_name, final_stat.st_mode
+
+
+def _tool_entrypoint_result(
+    status: str, reason: str, warning: Optional[str] = None, resolved_tool: Optional[dict] = None,
+) -> dict:
+    return {
+        "tool_status": status,
+        "warnings": [warning] if warning else [],
+        "resolved_tool": resolved_tool,
+        "reason": reason,
+    }
+
+
+def inspect_tool_entrypoint(
+    paths: RuntimePaths, raw_entrypoint: Optional[str], parse_error: Optional[str] = None,
+    *, root_check: Optional[dict] = None,
+) -> dict:
+    """Locate a single regular file under the external tools root."""
+    if parse_error not in ("invalid", "blocked"):
+        error = validate_tool_entrypoint_rel_path(raw_entrypoint)
+        if error is not None:
+            parse_error = "invalid" if error[0] == "INVALID_ARGUMENT" else "blocked"
+    if parse_error == "invalid":
+        return _tool_entrypoint_result("invalid", "invalid", "TOOL_ENTRYPOINT_INVALID")
+    if parse_error == "blocked":
+        return _tool_entrypoint_result(
+            "blocked", "boundary_violation", "TOOL_ENTRYPOINT_BOUNDARY_VIOLATION",
+        )
+
+    if root_check is None:
+        root_check = inspect_tools_root(paths)
+    if root_check["status"] != "ready":
+        return _tool_entrypoint_result(root_check["status"], root_check["reason"], root_check["warning"])
+
+    root = root_check["resolved_root"]
+    violation = None
+    try:
+        with ExitStack() as stack:
+            try:
+                anchor_fd, directories, root_fd, root_stat = _open_tool_root(root, stack)
+                root_identity = root_check.get("root_identity")
+                if root_identity is not None and root_identity != (root_stat.st_dev, root_stat.st_ino):
+                    raise OSError(errno.ESTALE, "Tool root changed during inspection")
+            except (OSError, RuntimeError, ValueError):
+                return _tool_entrypoint_result("unavailable", "root_inaccessible", "TOOLS_ROOT_UNAVAILABLE")
+            checked = _resolve_tool_target(
+                root, raw_entrypoint, anchor_fd, directories, root_fd, root_stat, stack=stack,
+            )
+            if checked is None:
+                violation = _tool_entrypoint_result(
+                    "blocked", "boundary_violation", "TOOL_ENTRYPOINT_BOUNDARY_VIOLATION",
+                )
+                return violation
+
+            target_real, mode = checked
+            if not stat.S_ISREG(mode):
+                violation = _tool_entrypoint_result("unavailable", "not_regular_file", "TOOL_ENTRYPOINT_UNAVAILABLE")
+                return violation
+            return _tool_entrypoint_result("found", "found", resolved_tool={
+                "relative_path": raw_entrypoint, "resolved_path": str(target_real),
+            })
+    except _MissingToolTarget:
+        return _tool_entrypoint_result("missing", "not_found", "TOOL_ENTRYPOINT_NOT_FOUND")
+    except (OSError, RuntimeError, ValueError) as error:
+        if violation is not None and isinstance(error, OSError):
+            return violation
+        return _tool_entrypoint_result("unavailable", "inaccessible", "TOOL_ENTRYPOINT_UNAVAILABLE")
 
 
 _KIT_ENTRY_LIMIT = 30

@@ -23,6 +23,7 @@ from .kb_parser import (
     INBOX,
     validate_body_against_template,
     validate_kit_asset_rel_path,
+    validate_tool_entrypoint_rel_path,
 )
 from .runtime import (
     MemKBError,
@@ -63,6 +64,8 @@ _PRIVATE_SOURCE = re.compile(
     re.IGNORECASE,
 )
 _NOTE_ID = re.compile(r"kb-[0-9]{8}-[0-9a-f]{6}")
+_STAGING_NAME = re.compile(r"\.memkb-draft-[0-9a-f]{32}\.tmp")
+_UNCONFIRMED_PUBLICATION = "Existing draft publication cannot be confirmed; refusing duplicate draft"
 _YAML_SPECIAL = re.compile(r"[\x7f-\x9f\u2028\u2029]")
 
 
@@ -96,6 +99,19 @@ def _validate_shape(request_id, payload):
         _require_text("source_note", source_note)
     if payload["supersedes"] is not None:
         _require_text("supersedes", payload["supersedes"])
+
+    tool_entrypoint = payload["tool_entrypoint"]
+    if tool_entrypoint is not None:
+        if payload["doc_type"] != "playbook":
+            raise MemKBError("INVALID_ARGUMENT", "tool_entrypoint is only allowed when doc_type is playbook")
+        error = validate_tool_entrypoint_rel_path(tool_entrypoint)
+        if error is not None:
+            code, message = error
+            raise MemKBError(code, message)
+        try:
+            tool_entrypoint.encode("utf-8")
+        except UnicodeEncodeError:
+            raise MemKBError("INVALID_ARGUMENT", "tool_entrypoint must be valid Unicode") from None
 
     kit_fields = (payload["template_files"], payload["file_format"], payload["template_version"])
     if payload["doc_type"] != "kit":
@@ -229,6 +245,26 @@ def _validate_kit_assets_for_draft(paths: RuntimePaths, payload: dict) -> list:
     if inspection["has_type_mismatch"]:
         warnings.append("TEMPLATE_ASSET_TYPE_MISMATCH")
     return warnings
+
+
+def _validate_tool_entrypoint_for_draft(paths: RuntimePaths, payload: dict) -> list:
+    tool_entrypoint = payload.get("tool_entrypoint")
+    if payload["doc_type"] != "playbook" or tool_entrypoint is None:
+        return []
+    inspection = kb_resources.inspect_tool_entrypoint(paths, tool_entrypoint)
+    status = inspection["tool_status"]
+    reason = inspection["reason"]
+    if status == "blocked" or reason == "boundary_violation":
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", "tool_entrypoint violates the tools_root boundary")
+    if reason == "root_boundary_violation":
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", "Configured tools_root violates the workspace boundary")
+    if status == "invalid" or reason == "invalid":
+        raise MemKBError("INVALID_ARGUMENT", "tool_entrypoint is invalid")
+    if reason == "not_regular_file":
+        raise MemKBError("INVALID_ARGUMENT", "tool_entrypoint must point to a regular file")
+    if status == "found":
+        return []
+    return list(inspection["warnings"])
 
 
 def _validate_sources(payload):
@@ -450,6 +486,8 @@ def _markdown(note_id, date, payload):
         for field in ("file_format", "template_version"):
             if payload[field] is not None:
                 fields[field] = payload[field]
+    if payload["doc_type"] == "playbook" and payload["tool_entrypoint"] is not None:
+        fields["tool_entrypoint"] = payload["tool_entrypoint"]
 
     lines = ["---"]
     for key, value in fields.items():
@@ -467,7 +505,7 @@ def _staging_identity(info):
 
 
 def _remove_temporary(inbox_fd, name, identity):
-    if not re.fullmatch(r"\.memkb-draft-[0-9a-f]{32}\.tmp", name):
+    if not _STAGING_NAME.fullmatch(name):
         raise MemKBError("PATH_BOUNDARY_VIOLATION", "Invalid draft staging path")
     try:
         info = os.stat(name, dir_fd=inbox_fd, follow_symlinks=False)
@@ -483,9 +521,15 @@ def _clean_pending_staging(paths, vault_fd, inbox_fd, staging):
     _remove_temporary(inbox_fd, staging["name"], staging["identity"])
 
 
-def _publish(paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, warnings=None):
+def _tool_configuration_changed(paths, latest_paths, payload):
+    return payload["tool_entrypoint"] is not None and (
+        paths.tools_root, paths.tools_root_error
+    ) != (latest_paths.tools_root, latest_paths.tools_root_error)
+
+
+def _publish(paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, payload, warnings, *, reserved_here):
     if _target_exists(paths, vault_fd, inbox_fd, name):
-        return False
+        return False, paths, warnings
     while True:
         temporary = f".memkb-draft-{token_hex(16)}.tmp"
         try:
@@ -496,17 +540,36 @@ def _publish(paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, wa
             continue
         break
     identity = _staging_identity(os.fstat(descriptor))
+    staging = {"name": temporary, "identity": identity}
     try:
         # Reserve the actual inode before any bytes are written. On restart an
         # entry at the planned name may belong to a different file entirely.
-        _save_staging(paths, request_id, {"name": temporary, "identity": identity}, warnings=warnings)
+        _save_staging(paths, request_id, staging, warnings=warnings)
         with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
-        _workspace(paths, state_fd=state_fd)
+        latest_paths = _workspace(paths, state_fd=state_fd)
+        if _tool_configuration_changed(paths, latest_paths, payload):
+            try:
+                latest_warnings = _validate_tool_entrypoint_for_draft(latest_paths, payload)
+            except MemKBError as error:
+                if reserved_here and error.code in ("PATH_BOUNDARY_VIOLATION", "INVALID_ARGUMENT"):
+                    # This call reserved the row and has not linked a draft.
+                    _check_database(latest_paths)
+                    with db.write_connection(latest_paths.state_root, DRAFT_DATABASE, create=False) as connection:
+                        with db.write_transaction(connection):
+                            connection.execute(
+                                "DELETE FROM draft_idempotency WHERE request_id = ? AND write_state = 'PENDING_WRITE'",
+                                (request_id,),
+                            )
+                raise
+            if latest_warnings != warnings:
+                _save_staging(latest_paths, request_id, staging, warnings=latest_warnings)
+                warnings = latest_warnings
+        paths = latest_paths
         if _target_exists(paths, vault_fd, inbox_fd, name):
-            return False
+            return False, paths, warnings
         actual = os.stat(temporary, dir_fd=inbox_fd, follow_symlinks=False)
         if actual.st_nlink != 1 or _staging_identity(actual) != identity:
             raise MemKBError("PATH_BOUNDARY_VIOLATION", "Draft staging file changed before publication")
@@ -515,9 +578,9 @@ def _publish(paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, wa
         except FileExistsError:
             # Revalidate a racing winner before treating its path as an ordinary collision.
             _target_exists(paths, vault_fd, inbox_fd, name)
-            return False
+            return False, paths, warnings
         os.fsync(inbox_fd)
-        return True
+        return True, paths, warnings
     finally:
         try:
             _remove_temporary(inbox_fd, temporary, identity)
@@ -554,7 +617,7 @@ def _recovery_path(paths, snapshot, note_id):
             paths=sorted(note.rel_path for note in matches),
         )
     if any(note_id in entry.unverified_ids for entry in snapshot.notes):
-        raise MemKBError("VAULT_UNAVAILABLE", "Existing draft metadata could not be verified")
+        raise MemKBError("VAULT_UNAVAILABLE", _UNCONFIRMED_PUBLICATION)
     if not matches:
         return None
     match, = matches
@@ -570,12 +633,65 @@ def _recovery_path(paths, snapshot, note_id):
     return note.rel_path
 
 
+def _has_publication_evidence(paths, row, snapshot, staging):
+    """Check whether the original publication may already exist."""
+    name = staging.get("name") if isinstance(staging, dict) else None
+    identity = staging.get("identity") if isinstance(staging, dict) else None
+    if not isinstance(name, str) or not _STAGING_NAME.fullmatch(name):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", "Invalid draft staging path")
+    if not isinstance(identity, list) or len(identity) != 3:
+        raise MemKBError("KB_DEGRADED", "Invalid draft staging identity")
+    device, inode, _ = identity
+    if any((entry.device, entry.inode) == (device, inode) for entry in snapshot.notes):
+        return True
+
+    with _open_inbox(paths, missing_ok=True) as (vault_fd, inbox_fd):
+        if inbox_fd is None:
+            return False
+        verify_directory_lock(paths.vault_root, vault_fd)
+        verify_directory_lock(paths.vault_root / INBOX, inbox_fd)
+        try:
+            info = os.stat(name, dir_fd=inbox_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(info.st_mode) and _staging_identity(info) == identity and info.st_nlink > 1:
+                return True
+
+        planned = row["initial_rel_path"]
+        try:
+            info = os.stat(Path(planned).name, dir_fd=inbox_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISREG(info.st_mode) and _staging_identity(info) == identity:
+            return True
+        # An editor can replace the original inode and lose its ID. Only a
+        # complete, different note matching the current file proves a collision.
+        for entry in snapshot.notes:
+            note = entry.note
+            if note.rel_path != planned:
+                continue
+            if (
+                (entry.device, entry.inode, entry.mtime_ns, entry.ctime_ns, entry.size)
+                != (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+                or note.doc_id in (None, row["note_id"])
+                or note.parse_error or note.missing_fields or note.invalid_fields
+                or note.raw_type not in FORMAL_DIRECTORIES.values()
+                or note.effective_status in ("ignored", "invalid")
+                or not note.body_text.strip() or "\0" in note.body_text
+            ):
+                return True
+            return False
+        return True
+
+
 def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row):
+    reserved_here = row is None
     snapshot = None
     staging = None
     if row is not None:
         snapshot = kb_store.scan_vault(paths, stable=True)
-        _workspace(paths, state_fd=state_fd)
+        paths = _workspace(paths, state_fd=state_fd)
         rel_path = _recovery_path(paths, snapshot, row["note_id"])
         stored = json.loads(row["response_json"])
         staging = stored.get("staging")
@@ -587,9 +703,13 @@ def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row):
             return _record_written(
                 paths, request_id, row["note_id"], rel_path, warnings=stored.get("warnings")
             )
+        if staging is not None and _has_publication_evidence(paths, row, snapshot, staging):
+            raise MemKBError("VAULT_UNAVAILABLE", _UNCONFIRMED_PUBLICATION)
 
     _validate_body_against_vault_template(paths, payload, pending_unwritten=row is not None)
     draft_warnings = _validate_kit_assets_for_draft(paths, payload)
+    paths = _workspace(paths, state_fd=state_fd)
+    draft_warnings.extend(_validate_tool_entrypoint_for_draft(paths, payload))
 
     with _open_inbox(paths) as (vault_fd, inbox_fd):
         timestamp = row["created_at"] if row else _now()
@@ -598,13 +718,16 @@ def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row):
         target_exists = _target_exists(paths, vault_fd, inbox_fd, name)
         if snapshot is None:
             snapshot = kb_store.scan_vault(paths, stable=True)
-            _workspace(paths, state_fd=state_fd)
+            latest_paths = _workspace(paths, state_fd=state_fd)
+            if _tool_configuration_changed(paths, latest_paths, payload):
+                draft_warnings = _validate_tool_entrypoint_for_draft(latest_paths, payload)
+            paths = latest_paths
         _require_index(paths)
         while target_exists:
             name = next(names)
             target_exists = _target_exists(paths, vault_fd, inbox_fd, name)
         rel_path = f"{INBOX}/{name}"
-        if row is None:
+        if reserved_here:
             row = _reserve(paths, request_id, payload_hash, timestamp, rel_path, snapshot)
         else:
             if staging is not None:
@@ -615,9 +738,13 @@ def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row):
         note_id = row["note_id"]
         contents = _markdown(note_id, timestamp[:10], payload)
         try:
-            while not _publish(
-                paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, warnings=draft_warnings
-            ):
+            while True:
+                published, paths, draft_warnings = _publish(
+                    paths, state_fd, vault_fd, inbox_fd, name, request_id, contents, payload, draft_warnings,
+                    reserved_here=reserved_here,
+                )
+                if published:
+                    break
                 name = next(names)
                 while _target_exists(paths, vault_fd, inbox_fd, name):
                     name = next(names)
@@ -633,6 +760,7 @@ def kb_write_draft(
     tags: list, sources: Optional[list] = None, source_note: Optional[str] = None,
     supersedes: Optional[str] = None, template_files: Optional[list] = None,
     file_format: Optional[str] = None, template_version: Optional[str] = None,
+    tool_entrypoint: Optional[str] = None,
     paths: Optional[RuntimePaths] = None,
 ) -> dict:
     """Save, recover or replay a draft request in the configured Vault."""
@@ -641,7 +769,7 @@ def kb_write_draft(
         "tags": tags, "sources": [] if sources is None else sources,
         "source_note": source_note, "supersedes": supersedes,
         "template_files": template_files, "file_format": file_format,
-        "template_version": template_version,
+        "template_version": template_version, "tool_entrypoint": tool_entrypoint,
     }
     _validate_shape(request_id, payload)
     hash_payload = {
@@ -652,6 +780,8 @@ def kb_write_draft(
         hash_payload["template_files"] = template_files
         hash_payload["file_format"] = file_format
         hash_payload["template_version"] = template_version
+    if doc_type == "playbook" and tool_entrypoint is not None:
+        hash_payload["tool_entrypoint"] = tool_entrypoint
     canonical = json.dumps(hash_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload_hash = sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -661,9 +791,11 @@ def kb_write_draft(
             _validate_sources(payload)
             _validate_body_against_vault_template(paths, payload)
             _validate_kit_assets_for_draft(paths, payload)
+            _validate_tool_entrypoint_for_draft(paths, payload)
         # Draft lock first, then index lock only during sync. No state directory
         # lock or SQLite write transaction spans a scan or Vault file write.
         with draft_lock(paths) as state_fd:
+            paths = _workspace(paths, state_fd=state_fd)
             row = _request(paths, request_id)
             if row is not None:
                 if row["payload_hash"] != payload_hash:

@@ -40,6 +40,25 @@ _YAML_ESCAPES = {
 }
 _LIST_ITEM = re.compile(r"( *)-(?:[ \t]+(.*)|$)")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_ASCII_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_DRIVE_PREFIX = re.compile(r"(?:^|/)[A-Za-z]:")
+# The parser keeps bare numeric values as strings. Record their spelling only for tool_entrypoint.
+_BARE_NUMERIC = re.compile(
+    r"""
+    [+-]?(?:
+        (?:
+            [0-9](?:_?[0-9])*(?:\.(?:[0-9](?:_?[0-9])*)?)?
+            | \.[0-9](?:_?[0-9])*
+        )
+        (?:e[+-]?[0-9](?:_?[0-9])*)?
+        | 0x[0-9a-f](?:_?[0-9a-f])*
+        | 0o[0-7](?:_?[0-7])*
+        | 0b[01](?:_?[01])*
+        | \.inf
+    ) | \.nan
+    """,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
 Scalar = Union[str, bool, None]
 Value = Union[Scalar, Tuple[Scalar, ...]]
 
@@ -49,6 +68,7 @@ class Frontmatter:
     fields: Dict[str, Value]
     body: str
     parse_error: Optional[str] = None
+    numeric_fields: Tuple[str, ...] = ()
 
 
 def _decode_escape(match: re.Match) -> str:
@@ -226,6 +246,7 @@ def parse_frontmatter(text: str) -> Frontmatter:
         return Frontmatter({}, text, "line 1: closing Frontmatter delimiter is missing")
 
     fields = {}
+    numeric_fields = []
     body = "".join(pieces[(end + 1) * 2:])
     yaml_lines = lines[1:end]
     for line_number, line in enumerate(yaml_lines, 2):
@@ -253,6 +274,13 @@ def parse_frontmatter(text: str) -> Frontmatter:
                 scalar = _scalar(value)
                 if scalar is not None:
                     fields[key] = scalar
+                    if (
+                        key == "tool_entrypoint"
+                        and isinstance(scalar, str)
+                        and not value.startswith(("'", '"'))
+                        and _BARE_NUMERIC.fullmatch(scalar)
+                    ):
+                        numeric_fields.append(key)
                 elif not value or value.startswith("#"):
                     items, index = _block_list(yaml_lines, index)
                     fields[key] = items or None
@@ -261,7 +289,7 @@ def parse_frontmatter(text: str) -> Frontmatter:
                     fields[key] = _without_comment(value) if key == "status" else None
         except ValueError as error:
             return Frontmatter({}, body, f"line {line_number}: {error}")
-    return Frontmatter(fields, body)
+    return Frontmatter(fields, body, numeric_fields=tuple(numeric_fields))
 
 
 @dataclass(frozen=True)
@@ -289,6 +317,8 @@ class Note:
     template_files: Tuple[str, ...] = ()
     declared_file_format: str = ""
     template_version: str = ""
+    tool_entrypoint: Optional[str] = None
+    tool_entrypoint_error: Optional[str] = None
 
     @property
     def labels(self) -> Tuple[str, ...]:
@@ -344,6 +374,8 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
     template_files = ()
     declared_file_format = ""
     template_version = ""
+    tool_entrypoint = None
+    tool_entrypoint_error = None
     if directory not in KNOWLEDGE_DIRECTORIES:
         status = "ignored"
     elif parsed.parse_error:
@@ -379,6 +411,21 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
             status = raw_status if raw_status else "unmarked_formal"
         if doc_type and directory != INBOX and not _missing(raw_type) and raw_type != doc_type:
             anomalies.append("TYPE_DIR_MISMATCH")
+
+        if (
+            doc_type == "playbook"
+            and "TYPE_DIR_MISMATCH" not in anomalies
+            and "tool_entrypoint" in fields
+        ):
+            raw_entrypoint = fields["tool_entrypoint"]
+            if not isinstance(raw_entrypoint, str) or "tool_entrypoint" in parsed.numeric_fields:
+                tool_entrypoint_error = "invalid"
+            else:
+                error = validate_tool_entrypoint_rel_path(raw_entrypoint)
+                if error is None:
+                    tool_entrypoint = raw_entrypoint
+                else:
+                    tool_entrypoint_error = "invalid" if error[0] == "INVALID_ARGUMENT" else "blocked"
 
         if doc_type == "kit" or raw_type == "kit":
             raw_files = fields.get("template_files")
@@ -439,6 +486,8 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
         template_files=template_files,
         declared_file_format=declared_file_format,
         template_version=template_version,
+        tool_entrypoint=tool_entrypoint,
+        tool_entrypoint_error=tool_entrypoint_error,
     )
 
 
@@ -727,6 +776,10 @@ def validate_body_against_template(body_md: str, expected_sections: Iterable[str
     }
 
 
+def _has_invalid_relative_path_segments(parts: Iterable[str]) -> bool:
+    return any(part in ("", ".", "..") for part in parts)
+
+
 def validate_kit_asset_rel_path(raw: object) -> Optional[Tuple[str, str]]:
     """Return (error_code, message) if a kit asset relative path is invalid, else None."""
     if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
@@ -737,13 +790,30 @@ def validate_kit_asset_rel_path(raw: object) -> Optional[Tuple[str, str]]:
         return ("PATH_BOUNDARY_VIOLATION", "template_files path must be a relative path inside _assets/")
     trimmed = raw[:-1] if raw.endswith("/") else raw
     parts = trimmed.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    if _has_invalid_relative_path_segments(parts):
         return ("PATH_BOUNDARY_VIOLATION", "template_files path must stay within _assets/")
     if parts[0] != ASSETS_ROOT or trimmed in (ASSETS_ROOT, KIT_ASSETS_DIR):
         return (
             "PATH_BOUNDARY_VIOLATION",
             "template_files path must point to a file or subdirectory inside _assets/",
         )
+    return None
+
+
+def validate_tool_entrypoint_rel_path(raw: object) -> Optional[Tuple[str, str]]:
+    """Return a sanitized (error_code, message) for an invalid tool entrypoint."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or _ASCII_CONTROL.search(raw):
+        return (
+            "INVALID_ARGUMENT",
+            "tool_entrypoint must be a nonempty string without surrounding whitespace or ASCII control characters",
+        )
+    if (
+        raw.startswith("~")
+        or "\\" in raw
+        or _WINDOWS_DRIVE_PREFIX.search(raw)
+        or _has_invalid_relative_path_segments(raw.split("/"))
+    ):
+        return ("PATH_BOUNDARY_VIOLATION", "tool_entrypoint must point to a relative file path inside tools_root")
     return None
 
 

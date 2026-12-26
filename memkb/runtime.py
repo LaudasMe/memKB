@@ -6,11 +6,12 @@ import json
 import os
 import stat
 import sys
+from collections import deque
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional, Union
+from typing import Iterator, Optional, Tuple, Union
 from unicodedata import normalize
 from uuid import UUID, uuid4
 
@@ -38,6 +39,8 @@ class WorkspaceConfig:
     template_version: str
     created_at: str
     updated_at: str
+    # Tools configuration is independent of the workspace binding.
+    tools_root: Optional[str] = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,11 @@ class RuntimePaths:
     state_root: Path
     vault_root: Path
     config: Optional[WorkspaceConfig]
+    # Resolve this configured path only when an operation needs to inspect tools.
+    tools_root: Optional[Path] = field(default=None, compare=False)
+    tools_root_source: Optional[str] = field(default=None, compare=False)
+    tools_root_error: Optional[str] = field(default=None, compare=False)
+    tools_root_config_invalid: bool = field(default=False, compare=False)
 
 
 def real_path(path: Path) -> Path:
@@ -86,6 +94,91 @@ def contains_path(root: Path, target: Path) -> bool:
 def paths_overlap(first: Path, second: Path) -> bool:
     """Detect identical or nested physical paths, including volume spelling aliases."""
     return same_path(first, second) or contains_path(first, second) or contains_path(second, first)
+
+
+def _validate_tools_root_syntax(raw_path: object) -> str:
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or raw_path != raw_path.strip()
+        or any(ord(character) < 32 or character == "\x7f" for character in raw_path)
+    ):
+        raise MemKBError("INVALID_ARGUMENT", "Invalid tools root syntax", reason="invalid_syntax")
+    if not Path(raw_path).is_absolute():
+        raise MemKBError(
+            "PATH_BOUNDARY_VIOLATION", "Tools root must be absolute", reason="root_boundary_violation"
+        )
+    return raw_path
+
+
+def _resolve_tools_directory(path: Path) -> Path:
+    """Resolve existing components without cancelling invalid parents against '..'."""
+    root = Path("/")
+    current = root
+    pending = deque(path.parts[1:])
+    link_count = 0
+    while pending:
+        part = pending.popleft()
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        try:
+            mode = candidate.lstat().st_mode
+        except FileNotFoundError:
+            if ".." in pending:
+                raise
+            return candidate.joinpath(*pending)
+        if stat.S_ISLNK(mode):
+            link_count += 1
+            if link_count > 40:
+                raise OSError(errno.ELOOP, "Too many symbolic links in tools root")
+            target = Path(os.readlink(candidate))
+            if target.is_absolute():
+                current = root
+                pending.extendleft(reversed(target.parts[1:]))
+            else:
+                pending.extendleft(reversed(target.parts))
+        elif not stat.S_ISDIR(mode):
+            raise NotADirectoryError(errno.ENOTDIR, "A tools root component is not a directory")
+        else:
+            current = candidate
+    return current
+
+
+def _tools_root_overlaps_workspace(locations: Tuple[Path, ...], workspace_roots: Tuple[Path, ...]) -> bool:
+    # Reject lexical overlaps before samefile can follow a link at the leaf.
+    for path in locations:
+        if path == Path(path.anchor) or any(
+            path == root or path in root.parents or root in path.parents for root in workspace_roots
+        ):
+            return True
+    return any(paths_overlap(path, root) for path in locations for root in workspace_roots)
+
+
+def validate_tools_root(raw_path: object, *, state_root: Path, vault_root: Path) -> Path:
+    """Resolve a directory outside the workspace, allowing a missing suffix."""
+    path = Path(_validate_tools_root_syntax(raw_path))
+    try:
+        workspace_roots = tuple(dict.fromkeys((
+            state_root, vault_root, real_path(state_root), real_path(vault_root),
+        )))
+        # Check the supplied location before expanding its links. The normalized
+        # spelling is only for the boundary check, never for walking components.
+        raw_locations = tuple(dict.fromkeys((path, Path(os.path.normpath(path)))))
+        if not _tools_root_overlaps_workspace(raw_locations, workspace_roots):
+            tools_root = _resolve_tools_directory(path)
+            if not _tools_root_overlaps_workspace((tools_root,), workspace_roots):
+                return tools_root
+    except (MemKBError, OSError, RuntimeError, ValueError):
+        raise MemKBError(
+            "PATH_BOUNDARY_VIOLATION", "Cannot resolve tools root", reason="root_inaccessible"
+        ) from None
+    raise MemKBError(
+        "PATH_BOUNDARY_VIOLATION",
+        "Tools root must be separate from the State and Vault roots and below the filesystem root",
+        reason="root_boundary_violation",
+    )
 
 
 def resolve_child_path(root: Path, target: PathLike) -> Path:
@@ -133,10 +226,10 @@ def existing_path_mode(root: Path, name: str) -> Optional[int]:
         return None
 
 
-def _load_config(state_root: Path) -> Optional[WorkspaceConfig]:
+def _load_config(state_root: Path) -> Tuple[Optional[WorkspaceConfig], Optional[str]]:
     mode = existing_path_mode(state_root, "config.json")
     if mode is None:
-        return None
+        return None, None
     if not stat.S_ISREG(mode):
         raise MemKBError("INVALID_CONFIG", "config.json must be a regular file")
 
@@ -167,13 +260,24 @@ def _load_config(state_root: Path) -> Optional[WorkspaceConfig]:
             timestamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
             if timestamp.utcoffset() != timezone.utc.utcoffset(timestamp):
                 raise ValueError(f"{field} must use UTC")
-        return WorkspaceConfig(version, **{field: data[field] for field in fields})
+        tools_root = data.get("tools_root")
+        tools_root_error = None
+        if tools_root is not None:
+            try:
+                tools_root = _validate_tools_root_syntax(tools_root)
+            except MemKBError as error:
+                tools_root = None
+                tools_root_error = str(error.details["reason"])
+        config = WorkspaceConfig(
+            version, **{field: data[field] for field in fields}, tools_root=tools_root
+        )
+        return config, tools_root_error
     except (OSError, ValueError, RecursionError) as error:
         raise MemKBError("INVALID_CONFIG", f"Cannot use {path}: {error}") from error
 
 
 def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bool = False) -> RuntimePaths:
-    """Read configuration and resolve the two roots without creating files."""
+    """Resolve workspace roots and read the optional tools root without inspecting it."""
     state = os.environ.get("MEMKB_ROOT") or "~/.memkb"
     state_root = real_path(Path(state))
     if state_lock is not None:
@@ -189,7 +293,7 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bo
                 "RESTORE_IN_PROGRESS",
                 "A workspace restore is incomplete. Retry restore with the original manifest and --confirm.",
             )
-    config = _load_config(state_root)
+    config, config_tools_error = _load_config(state_root)
 
     env_vault = os.environ.get("MEMKB_VAULT")
     bound_vault = real_path(Path(config.vault_path)) if config else None
@@ -203,7 +307,29 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bo
         raise MemKBError(
             "PATH_BOUNDARY_VIOLATION", f"State and Vault roots overlap: {state_root}, {vault_root}"
         )
-    return RuntimePaths(state_root, vault_root, config)
+
+    config_tools_root = config.tools_root if config else None
+    tools_root = Path(config_tools_root) if config_tools_root is not None else None
+    tools_root_error = config_tools_error
+    tools_root_source = "config.json" if config_tools_root is not None or config_tools_error else None
+    env_tools_root = os.environ.get("MEMKB_TOOLS_ROOT")
+    if env_tools_root:
+        tools_root_source = "MEMKB_TOOLS_ROOT"
+        try:
+            tools_root = Path(_validate_tools_root_syntax(env_tools_root))
+            tools_root_error = None
+        except MemKBError as error:
+            tools_root = None
+            tools_root_error = str(error.details["reason"])
+    return RuntimePaths(
+        state_root,
+        vault_root,
+        config,
+        tools_root=tools_root,
+        tools_root_source=tools_root_source,
+        tools_root_error=tools_root_error,
+        tools_root_config_invalid=config_tools_error is not None,
+    )
 
 
 @contextmanager
@@ -280,13 +406,17 @@ def _atomic_publish_text(root: Path, name: str, contents: str, *, replace: bool)
                 pass
 
 
-def publish_workspace_config(paths: RuntimePaths) -> WorkspaceConfig:
+def publish_workspace_config(paths: RuntimePaths, *, tools_root: Optional[str] = None) -> WorkspaceConfig:
     """Publish the first Vault binding after initialization succeeds."""
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     config = WorkspaceConfig(
-        SCHEMA_VERSION, f"vault-{uuid4()}", str(paths.vault_root), TEMPLATE_VERSION, now, now
+        SCHEMA_VERSION, f"vault-{uuid4()}", str(paths.vault_root), TEMPLATE_VERSION, now, now,
+        tools_root=tools_root,
     )
+    data = asdict(config)
+    if config.tools_root is None:
+        data.pop("tools_root")
     atomic_create_text(
-        paths.state_root, "config.json", json.dumps(asdict(config), ensure_ascii=False, indent=2) + "\n"
+        paths.state_root, "config.json", json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     )
     return config

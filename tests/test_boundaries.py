@@ -395,7 +395,7 @@ class ModuleBoundaryTests(unittest.TestCase):
                 self.assertEqual(expected_priv, priv)
 
 
-EXPECTED_DESCRIPTOR_SHA256 = "9b9e1df36af35d8158c4fdb209db8352eec41f03695cee441fdca0d9f74bf344"
+EXPECTED_DESCRIPTOR_SHA256 = "d264ad728e5d5620481207b03fb37620e88f6123e856e3abebe88885f9002ccf"
 
 
 class ContractBaselineTests(unittest.TestCase):
@@ -454,7 +454,7 @@ class ContractBaselineTests(unittest.TestCase):
             self.assertEqual(
                 {
                     "python", "sqlite", "command", "skill", "workspace",
-                    "vault", "vault_templates", "kit_assets", "databases", "hosts",
+                    "vault", "vault_templates", "kit_assets", "playbook_tools", "databases", "hosts",
                 },
                 set(report),
             )
