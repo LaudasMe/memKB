@@ -31,27 +31,32 @@ EXPECTED_TOOLS = (
 ALLOWED_DEPENDENCIES = {
     "__init__": set(),
     "__main__": {"cli"},
-    "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_doctor", "ops_hosts", "ops_recovery", "runtime"},
+    "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_doctor", "ops_hosts", "ops_recovery", "runtime", "stats_report"},
     "contracts": {"runtime", "pref_store", "kb_store", "kb_draft"},
     "db": {"runtime"},
     "kb_draft": {"db", "kb_parser", "kb_resources", "kb_store", "runtime"},
     "kb_parser": set(),
     "kb_resources": {"kb_parser", "runtime"},
-    "kb_store": {"db", "kb_parser", "kb_resources", "runtime"},
+    "kb_store": {"db", "kb_parser", "kb_resources", "runtime", "usage_stats"},
     "mcp_server": {"contracts", "pref_store", "runtime"},
     "ops": {"db", "kb_parser", "runtime"},
-    "ops_doctor": {"db", "kb_draft", "kb_parser", "kb_resources", "kb_store", "ops", "ops_hosts", "pref_store", "runtime"},
+    "ops_doctor": {
+        "db", "kb_draft", "kb_parser", "kb_resources", "kb_store",
+        "ops", "ops_hosts", "pref_store", "runtime", "usage_stats",
+    },
     "ops_hosts": {"kb_parser", "ops", "runtime"},
     "ops_recovery": {"db", "kb_draft", "ops", "pref_store", "runtime"},
     "pref_store": {"db", "runtime"},
     "runtime": set(),
+    "stats_report": {"kb_store", "runtime", "usage_stats"},
+    "usage_stats": {"db", "kb_parser", "runtime"},
 }
 # Production code now has zero cross-module private accesses.
 KNOWN_PRIVATE_ACCESSES = set()
 EXPECTED_CLI_COMMANDS = {
     "init", "print-config", "doctor", "install", "mcp",
     "backup", "restore", "purge-pref", "reindex", "vault-snapshot",
-    "pref", "candidate", "kb",
+    "pref", "candidate", "kb", "stats",
 }
 INCOMPLETE_WARNING = (
     "Orphan asset scan is incomplete because one or more notes could not be parsed; "

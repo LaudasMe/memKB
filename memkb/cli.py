@@ -4,10 +4,11 @@ import argparse
 import json
 import sys
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from typing import Optional, Sequence
 
-from . import contracts, kb_store, ops, ops_doctor, ops_hosts, ops_recovery
-from .runtime import MemKBError
+from . import contracts, kb_store, ops, ops_doctor, ops_hosts, ops_recovery, stats_report
+from .runtime import MemKBError, resolve_runtime_paths
 
 _MAX_ARGUMENT_BYTES = 4 * 1024 * 1024
 
@@ -63,13 +64,25 @@ def _read_arguments(source):
     return arguments
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def _positive_integer(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def main(argv: Optional[Sequence[str]] = None, *, as_of_utc: Optional[datetime] = None) -> int:
     parser = _ArgumentParser(prog="memkb")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="initialize the local state and Vault")
     commands.add_parser("print-config", help="print copyable MCP settings for the three hosts")
     doctor = commands.add_parser("doctor", help="inspect local and host health without writes")
     doctor.add_argument("--dsh-config", metavar="FILE", help="inspect an explicit DSH profile or overlay")
+    stats = commands.add_parser("stats", help="inspect knowledge read statistics without writes")
+    stats.add_argument("--window", choices=stats_report.WINDOW_DAYS, default="30d", help="active ranking window")
+    stats.add_argument("--type", dest="doc_type", choices=stats_report.DOC_TYPES, help="filter by document type")
+    stats.add_argument("--top", type=_positive_integer, default=20, metavar="N", help="limit active ranking rows")
+    stats.add_argument("--json", action="store_true", help="print the statistics as JSON")
     install = commands.add_parser("install", help="install the checkout, workspace assets and Skill")
     install.add_argument("--dry-run", action="store_true", help="preview files without writing")
     install.add_argument("--upgrade-templates", action="store_true", help="upgrade backed-up original assets")
@@ -101,6 +114,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(ops_hosts.print_config())
         elif command == "doctor":
             print(json.dumps(ops_doctor.doctor(dsh_config=arguments["dsh_config"]), indent=2, ensure_ascii=False))
+        elif command == "stats":
+            report = stats_report.build_report(
+                resolve_runtime_paths(),
+                as_of_utc=as_of_utc if as_of_utc is not None else datetime.now(timezone.utc),
+                window=arguments["window"],
+                doc_type=arguments["doc_type"],
+            )
+            report["active_ranking"] = report["active_ranking"][:arguments["top"]]
+            if arguments["json"]:
+                print(json.dumps(report, ensure_ascii=True))
+            else:
+                print(stats_report.format_text(report))
         elif command == "install":
             report = ops.install_workspace(**arguments)
             if report.trigram["status"] == "ready":
@@ -131,7 +156,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if arguments:
                     raise MemKBError("INVALID_ARGUMENT", "--arguments-json cannot be combined with tool flags")
                 arguments = _read_arguments(source)
-            print(json.dumps(contracts.dispatch(tool, arguments)))
+            client = "cli" if tool == "kb_read" else "unknown"
+            print(json.dumps(contracts.dispatch(tool, arguments, client=client)))
     except MemKBError as error:
         print(f"{error.code}: {error}", file=sys.stderr)
         if error.details:

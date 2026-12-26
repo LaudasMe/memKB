@@ -105,13 +105,20 @@ def _regular_file(root, path):
     return info
 
 
-def database_files(root, name):
-    """Inspect main, -wal, -shm and -journal regular files without banning hardlinks globally."""
+def database_files(root, name, *, require_private=False):
+    """Inspect main, -wal, -shm and -journal regular files."""
     path = root / name
-    return {
+    files = {
         suffix: _regular_file(root, path.with_name(path.name + suffix))
         for suffix in ("", "-wal", "-shm", "-journal")
     }
+    if require_private:
+        for suffix, info in files.items():
+            if info is not None and info.st_nlink != 1:
+                raise MemKBError(
+                    "PATH_BOUNDARY_VIOLATION", f"Expected a private database file: {root / (name + suffix)}",
+                )
+    return files
 
 
 def _connect(path, options):
@@ -156,14 +163,19 @@ def write_connection(root: Path, name: str, *, create=True, state_lock=None, all
             yield connection
 
 
-def read_snapshot(root: Path, name: str, queries, *, state_lock=None, allow_restore=False):
+def read_snapshot(
+    root: Path, name: str, queries, *, state_lock=None, allow_restore=False,
+    busy_timeout_ms=None, worker_timeout=None, require_private=False,
+):
     """Execute internal SELECTs in a disk-write-free SQLite transaction."""
+    if busy_timeout_ms is None:
+        busy_timeout_ms = BUSY_TIMEOUT_MS
     lock = state_access(root, shared=True) if state_lock is None else nullcontext(state_lock)
     with lock as descriptor:
         if descriptor is None:
             return None
         resolve_runtime_paths(state_lock=descriptor, allow_restore=allow_restore)
-        files = database_files(root, name)
+        files = database_files(root, name, require_private=require_private)
         if files[""] is None:
             return None
         journal = files["-journal"]
@@ -171,10 +183,10 @@ def read_snapshot(root: Path, name: str, queries, *, state_lock=None, allow_rest
             raise sqlite3.OperationalError("SQLite rollback journal requires recovery before reading")
         completed = subprocess.run(
             [sys.executable, "-I", "-B", "-c", _READ_WORKER],
-            input=json.dumps([str(root / name), BUSY_TIMEOUT_MS, queries]),
+            input=json.dumps([str(root / name), busy_timeout_ms, queries]),
             capture_output=True,
             text=True,
-            timeout=BUSY_TIMEOUT_MS / 1000 + 5,
+            timeout=busy_timeout_ms / 1000 + 5 if worker_timeout is None else worker_timeout,
             check=True,
             pass_fds=(descriptor,),
         )

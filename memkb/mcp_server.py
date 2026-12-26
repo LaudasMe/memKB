@@ -13,10 +13,23 @@ _MAX_BODY_BYTES = 4 * 1024 * 1024
 _DISCARD_BYTES = 64 * 1024
 _PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 _CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
 _SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 _IDENTITY = {"name": "memkb", "version": __version__}
 _CAPABILITIES = {"tools": {"listChanged": False}}
 _UNCACHED = {"ttlMs": 0, "cacheScope": "private"}
+_CLIENT_NAMES = {
+    "codex": "codex",
+    "codex-cli": "codex",
+    "codex-mcp-client": "codex",
+    "agy": "agy",
+    "antigravity": "agy",
+    "antigravity-client": "agy",
+    "dsh": "dsh",
+    "dsh-mcp-client": "dsh",
+    "deepseek-harness": "dsh",
+    "deepseek harness": "dsh",
+}
 
 
 class _ProtocolError(Exception):
@@ -64,9 +77,16 @@ def _messages(stream):
             yield _ProtocolError(-32700, "Invalid JSON")
 
 
-def _tool_result(name, arguments, version):
+def _normalize_client(info):
+    name = info.get("name") if isinstance(info, dict) else None
+    if not isinstance(name, str) or len(name) > 64:
+        return "unknown"
+    return _CLIENT_NAMES.get(name.strip().casefold(), "unknown")
+
+
+def _tool_result(name, arguments, version, client):
     try:
-        payload = contracts.dispatch(name, arguments)
+        payload = contracts.dispatch(name, arguments, client=client)
         is_error = False
     except MemKBError as error:
         payload = {"code": error.code, "message": str(error), "details": error.details}
@@ -82,6 +102,7 @@ class _Session:
     def __init__(self):
         self.legacy_version = None
         self.legacy_ready = False
+        self.legacy_client = "unknown"
 
     def _initialize(self, params):
         if self.legacy_version is not None:
@@ -96,6 +117,7 @@ class _Session:
         ):
             raise _ProtocolError(-32602, "initialize requires protocolVersion, capabilities and clientInfo")
         self.legacy_version = requested if requested in _LEGACY_VERSIONS else _LEGACY_VERSIONS[0]
+        self.legacy_client = _normalize_client(client)
         return {
             "protocolVersion": self.legacy_version,
             "serverInfo": _IDENTITY,
@@ -115,7 +137,7 @@ class _Session:
                 raise _ProtocolError(-32022, "Unsupported protocol version", {
                     "requested": version, "supported": list(SUPPORTED_PROTOCOL_VERSIONS),
                 })
-            result = self._dispatch(method, params, version)
+            result = self._dispatch(method, params, version, _normalize_client(meta.get(_CLIENT_INFO)))
             if method in ("server/discover", "tools/list"):
                 result.update(_UNCACHED)
             return {**result, "resultType": "complete", "_meta": {_SERVER_INFO: _IDENTITY}}
@@ -124,9 +146,9 @@ class _Session:
             return self._initialize(params)
         if method != "ping" and not self.legacy_ready:
             raise _ProtocolError(-32602, "Complete legacy initialization or declare the request's protocol metadata")
-        return self._dispatch(method, params, self.legacy_version)
+        return self._dispatch(method, params, self.legacy_version, self.legacy_client)
 
-    def _dispatch(self, method, params, version):
+    def _dispatch(self, method, params, version, client):
         if method == "ping":
             return {}
         if method == "server/discover":
@@ -148,7 +170,7 @@ class _Session:
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise _ProtocolError(-32602, "tools/call arguments must be an object")
-            return _tool_result(name, arguments, version)
+            return _tool_result(name, arguments, version, client)
         raise _ProtocolError(-32601, f"Unknown method: {method}")
 
     def handle(self, message):

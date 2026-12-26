@@ -5,10 +5,11 @@ import re
 import sqlite3
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from . import db, kb_draft, kb_resources, kb_store, pref_store
+from . import db, kb_draft, kb_resources, kb_store, pref_store, usage_stats
 from .kb_parser import (
     FORMAL_DIRECTORIES,
     KIT_ASSETS_DIR,
@@ -590,12 +591,23 @@ def _check_skill(skill: Path) -> dict:
     return {"path": str(skill), "status": status}
 
 
+def _check_usage_stats(paths):
+    stats = usage_stats.check_health(paths, as_of_utc=datetime.now(timezone.utc))
+    result = {"status": stats.status}
+    if stats.status == "not_started":
+        result["message"] = "Usage statistics start after the first eligible kb_read is successfully recorded."
+    elif stats.message:
+        result["message"] = stats.message
+    return result
+
+
 def _check_workspace_databases(paths):
     with db.state_access(paths.state_root, shared=True) as descriptor:
         return {
             "preferences": run_checked(_check_preferences, paths, descriptor),
             "draft_state": run_checked(kb_draft.diagnose_database, paths, descriptor),
             "kb_index": kb_store.diagnose_index(paths, state_lock=descriptor),
+            "usage_stats": _check_usage_stats(paths),
         }
 
 

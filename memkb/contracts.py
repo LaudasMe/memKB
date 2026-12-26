@@ -199,7 +199,7 @@ def _validate_value(name, value, schema):
         raise MemKBError("INVALID_ARGUMENT", f"{name} must be at most {schema['maximum']}", parameter=name)
 
 
-def dispatch(name, arguments):
+def dispatch(name, arguments, *, client="unknown"):
     """Validate public arguments before calling the current business entry point."""
     tool = TOOLS.get(name)
     if tool is None:
@@ -224,4 +224,6 @@ def dispatch(name, arguments):
         except (sqlite3.Error, OSError, subprocess.SubprocessError) as error:
             raise MemKBError("PREFERENCE_UNAVAILABLE", f"Preference database is unavailable: {error}") from error
     module = import_module(".kb_draft" if name == "kb_write_draft" else ".kb_store", __package__)
+    if name == "kb_read":
+        return module.kb_read(**arguments, client=client)
     return getattr(module, name)(**arguments)

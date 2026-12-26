@@ -91,7 +91,7 @@ class V11AcceptanceTests(unittest.TestCase):
         return raised.exception.details
 
     def test_at_v11_01_default_templates_write_and_section_read(self):
-        self.assertEqual("1.1.0", __version__)
+        self.assertEqual("1.2.0", __version__)
         self.assertEqual("1.1.0", TEMPLATE_VERSION)
         bodies = {
             "research": "## 结论\n先写结论。\n\n## 额外补充\n附加说明。\n\n## 调研问题\n验证乱序。\n\n## 发现与证据\n数据齐备。\n",

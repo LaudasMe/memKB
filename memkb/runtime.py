@@ -207,11 +207,14 @@ def resolve_runtime_paths(*, state_lock: Optional[int] = None, allow_restore: bo
 
 
 @contextmanager
-def lock_directory(path: Path, *, shared: bool = False) -> Iterator[int]:
+def lock_directory(path: Path, *, shared: bool = False, nonblocking: bool = False) -> Iterator[int]:
     """Lock the directory inode without creating a persistent lock file."""
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if nonblocking:
+            flags |= fcntl.LOCK_NB
+        fcntl.flock(descriptor, flags)
         yield descriptor
     finally:
         os.close(descriptor)

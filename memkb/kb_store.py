@@ -9,15 +9,15 @@ import sqlite3
 import stat
 import subprocess
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Optional, Tuple
 
-from . import db, kb_resources
+from . import db, kb_resources, usage_stats
 from .kb_parser import (
     FORMAL_DIRECTORIES,
     KNOWLEDGE_DIRECTORIES,
@@ -55,12 +55,14 @@ class ScannedNote:
     content_sha256: str
     is_utf8: bool = True
     unverified_ids: Tuple[str, ...] = ()
+    ctime_ns: int = 0
 
 
 @dataclass(frozen=True)
 class VaultSnapshot:
     notes: Tuple[ScannedNote, ...]
     missing_directories: Tuple[str, ...]
+    directory_stamps: tuple = ()
 
 
 @contextmanager
@@ -159,7 +161,7 @@ def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = N
     note = classify_note(relative.as_posix(), parsed, mtime_ns=info.st_mtime_ns)
     return ScannedNote(
         note, info.st_ino, info.st_mtime_ns, info.st_size, sha256(data).hexdigest(), is_utf8,
-        _unverified_draft_ids(data) if parsed.parse_error else (),
+        _unverified_draft_ids(data) if parsed.parse_error else (), ctime_ns=info.st_ctime_ns,
     )
 
 
@@ -174,9 +176,14 @@ def _directory_stamp_at(vault_fd, directory):
         return None
 
 
-def _scan_directory(paths, vault_fd, directory, notes, directory_stamps=None):
-    if directory_stamps is not None:
+def _scan_directory(paths, vault_fd, directory, notes, directory_stamps, *, stable):
+    try:
         directory_stamps[directory] = _directory_stamp_at(vault_fd, directory)
+    except OSError:
+        if stable:
+            raise
+        # A capture failure only disables later usage accounting.
+        directory_stamps[directory] = None
     physical = resolve_vault_path(paths, directory)
     relative = _relative_to_vault(paths, physical)
     if relative != directory:
@@ -193,7 +200,7 @@ def _scan_directory(paths, vault_fd, directory, notes, directory_stamps=None):
         except OSError as error:
             raise _unavailable(physical, error) from error
         try:
-            if directory_stamps is not None and (
+            if stable and (
                 _directory_stamp(os.fstat(descriptor)) != directory_stamps[directory]
             ):
                 raise MemKBError("VAULT_UNAVAILABLE", f"Directory changed during scan: {directory}")
@@ -211,7 +218,7 @@ def _scan_directory(paths, vault_fd, directory, notes, directory_stamps=None):
             # Check for escapes. The scan already includes actual notes at their own paths.
             resolve_vault_path(paths, child)
         elif is_dir:
-            _scan_directory(paths, vault_fd, child, notes, directory_stamps)
+            _scan_directory(paths, vault_fd, child, notes, directory_stamps, stable=stable)
         elif child.suffix.lower() == ".md":
             entry = read_note(paths, child.as_posix(), vault_fd=vault_fd)
             if entry.note.rel_path != child.as_posix():
@@ -231,16 +238,16 @@ def scan_vault(paths: Optional[RuntimePaths] = None, *, stable: bool = False) ->
     notes = []
     missing = []
     try:
-        root_stamp = _directory_stamp(os.fstat(vault_fd)) if stable else None
-        directory_stamps = {} if stable else None
         try:
+            root_stamp = _directory_stamp(os.fstat(vault_fd))
+            directory_stamps = {}
             for directory in KNOWLEDGE_DIRECTORIES:
-                if not _scan_directory(paths, vault_fd, Path(directory), notes, directory_stamps):
+                if not _scan_directory(paths, vault_fd, Path(directory), notes, directory_stamps, stable=stable):
                     missing.append(directory)
             current_root = paths.vault_root.lstat()
             if not os.path.samestat(os.fstat(vault_fd), current_root):
                 raise MemKBError("VAULT_UNAVAILABLE", f"Vault changed during scan: {paths.vault_root}")
-            if directory_stamps is not None:
+            if stable:
                 for directory, stamp in directory_stamps.items():
                     if _directory_stamp_at(vault_fd, directory) != stamp:
                         raise MemKBError("VAULT_UNAVAILABLE", f"Directory changed during scan: {directory}")
@@ -252,14 +259,9 @@ def scan_vault(paths: Optional[RuntimePaths] = None, *, stable: bool = False) ->
         os.close(vault_fd)
     classified = inspect_relationships(entry.note for entry in notes)
     return VaultSnapshot(
-        tuple(
-            ScannedNote(
-                note, entry.inode, entry.mtime_ns, entry.size, entry.content_sha256, entry.is_utf8,
-                entry.unverified_ids,
-            )
-            for note, entry in zip(classified, notes)
-        ),
+        tuple(replace(entry, note=note) for note, entry in zip(classified, notes)),
         tuple(missing),
+        ((Path("."), root_stamp), *directory_stamps.items()),
     )
 
 
@@ -912,10 +914,27 @@ def _matches_scan(snapshot, latest):
     return False
 
 
+def _snapshot_current_for_stats(paths, snapshot):
+    """Reject superseded scans without rereading Markdown under the statistics lock."""
+    if not snapshot.directory_stamps or snapshot.missing_directories:
+        return False
+    for relative, stamp in snapshot.directory_stamps:
+        if stamp is None or _directory_stamp((paths.vault_root / relative).lstat()) != stamp:
+            return False
+    for entry in snapshot.notes:
+        info = (paths.vault_root / entry.note.rel_path).lstat()
+        if (info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size) != (
+            entry.inode, entry.mtime_ns, entry.ctime_ns, entry.size,
+        ):
+            return False
+    return True
+
+
 def kb_read(
     *, target: str, target_kind: str = "id", section: Optional[str] = None,
     allow_draft: bool = False, allow_deprecated: bool = False,
     paths: Optional[RuntimePaths] = None,
+    client: str = "unknown",
 ) -> dict:
     """Resolve a current note identity, reread from disk, and extract Markdown."""
     _require_text("target", target)
@@ -979,11 +998,20 @@ def kb_read(
         result.update(_kit_result_extras(paths, current, list_entries=True))
 
     if section is None:
-        return {**result, "body_md": current.body_text}
+        result["body_md"] = current.body_text
+    else:
+        headings, matches = markdown_sections(current.body_text, section.strip())
+        if not matches:
+            raise MemKBError(
+                "INVALID_ARGUMENT", f"Section {section!r} was not found", available_headings=headings,
+            )
+        result.update(section=section.strip(), sections=matches)
 
-    headings, matches = markdown_sections(current.body_text, section.strip())
-    if not matches:
-        raise MemKBError(
-            "INVALID_ARGUMENT", f"Section {section!r} was not found", available_headings=headings,
-        )
-    return {**result, "section": section.strip(), "sections": matches}
+    if not snapshot.missing_directories:
+        # The index connection and sync lock have closed. Usage accounting is best effort.
+        with suppress(Exception):
+            usage_stats.record_read(
+                paths, current, others, client=client,
+                snapshot_current=lambda: _snapshot_current_for_stats(paths, snapshot),
+            )
+    return result
