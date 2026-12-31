@@ -69,16 +69,22 @@ def _base_fields(text: str):
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#") and line.strip() not in ("---", "...")
     ]
-    # YAML permits sequence entries at the indentation of the views key.
-    # Normalize just that list, stopping at the next top-level mapping.
-    for index, line in enumerate(lines[:-1]):
-        if line.strip().rstrip(":").strip("'\"") != "views" or not lines[index + 1].startswith("- "):
-            continue
-        for pos in range(index + 1, len(lines)):
-            if not lines[pos].startswith(("- ", " ")):
-                break
-            lines[pos] = "  " + lines[pos]
-        break
+    # A block sequence may start at the indentation of its mapping key.
+    # Shift its entire subtree, tracking original indents so nested lists
+    # end at the next sibling key or at the end of their parent block.
+    indents = []
+    key_indent = None
+    for index, line in enumerate(lines):
+        content = line.lstrip(" ")
+        indent = len(line) - len(content)
+        item = content == "-" or content.startswith("- ")
+        while indents and (indent < indents[-1] or (indent == indents[-1] and not item)):
+            indents.pop()
+        if item and indent == key_indent:
+            indents.append(indent)
+        lines[index] = "  " * len(indents) + line
+        key = re.fullmatch(r"""(?:- +)?([\w.-]+|'[^']+'|"[^"]+"):\s*(?:#.*)?""", content)
+        key_indent = indent + key.start(1) if key else None
     document = yaml_mapping(lines)
     raw, entries = document.get("views", ("", []))
     if raw and not raw.startswith("#") and raw != "[]":

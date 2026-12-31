@@ -181,3 +181,19 @@ class DoctorV14Tests(unittest.TestCase):
                 self.assertEqual("ready", self.diagnose()["vault"]["status"])
                 self.board.write_text(board.replace("name: 案例库", "name: 个人"))
                 self.assertIn("缺少视图 案例库", self.diagnose()["vault"]["old_skeleton"]["治理看板.base"])
+
+    def test_indentless_lists_inside_views_and_filters(self):
+        for key, indent in (("order", 4), ("sort", 4), ("and", 6), ("or", 6), ("- or", 8)):
+            with self.subTest(key=key):
+                lines = self.original.splitlines()
+                start = lines.index(" " * indent + key + ":") + 1
+                for i in range(start, len(lines)):
+                    if not lines[i].startswith(" " * (indent + 1)):
+                        break
+                    lines[i] = lines[i][2:]
+                board = "\n".join(lines) + "\n"
+                self.assertNotEqual(self.original, board)
+                self.board.write_text(board)
+                self.assertEqual("ready", self.diagnose()["vault"]["status"])
+                self.board.write_text(board.replace("name: 案例库", "name: 个人"))
+                self.assertIn("缺少视图 案例库", self.diagnose()["vault"]["old_skeleton"]["治理看板.base"])
