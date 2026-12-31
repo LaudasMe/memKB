@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 from . import SCHEMA_VERSION
 
 PathLike = Union[str, Path]
-TEMPLATE_VERSION = "1.1.0"
+TEMPLATE_VERSION = "1.4.0"
 RESTORE_MARKER = ".restore-in-progress.json"
 
 
@@ -250,6 +250,8 @@ def _load_config(state_root: Path) -> Tuple[Optional[WorkspaceConfig], Optional[
         fields = ("vault_path", "vault_id", "template_version", "created_at", "updated_at")
         if any(not isinstance(data.get(field), str) or not data[field] for field in fields):
             raise ValueError("Missing or invalid workspace fields")
+        if data["template_version"] not in ("1.0.0", "1.1.0", TEMPLATE_VERSION):
+            raise ValueError("Unsupported workspace template_version")
         if not Path(data["vault_path"]).is_absolute():
             raise ValueError("vault_path must be absolute")
         vault_id = data["vault_id"]

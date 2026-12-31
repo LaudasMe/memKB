@@ -19,7 +19,7 @@ def main():
     with isolated_workspace() as workspace:
         completed = workspace.run(
             [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--suite"],
-            timeout=240,
+            timeout=900,  # Includes both historical releases and real process-interruption tests.
         )
         print(completed.stdout, end="")
         print(completed.stderr, end="", file=sys.stderr)

@@ -11,19 +11,21 @@ import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from . import db
+from . import db, kb_draft
 from .kb_parser import (
     ASSETS_ROOT,
+    CASE_DIRECTORY,
+    FORMAL_DIRECTORIES,
     KIT_ASSETS_DIR,
-    KNOWLEDGE_DIRECTORIES,
     TEMPLATES_DIR,
+    knowledge_directories,
 )
 from .runtime import (
     TEMPLATE_VERSION,
@@ -43,23 +45,12 @@ from .runtime import (
 )
 
 _REPO = Path(__file__).resolve().parents[1]
-_VAULT_ASSETS_ROOT = _REPO / "assets/vault"
+VAULT_ASSETS_ROOT = _REPO / "assets/vault"
 SKILL_SOURCE = _REPO / "assets/skill/memory-kb/SKILL.md"
 COMMAND_SOURCE = _REPO / "bin/memkb"
 _VAULT_IGNORE = ".DS_Store\n.obsidian/workspace.json\n.obsidian/workspace-mobile.json\n"
-_VAULT_DIRS = (*KNOWLEDGE_DIRECTORIES, TEMPLATES_DIR, ASSETS_ROOT, KIT_ASSETS_DIR)
-VAULT_ASSETS = (
-    "INDEX.md",
-    "治理看板.base",
-    f"{TEMPLATES_DIR}/research.md",
-    f"{TEMPLATES_DIR}/decision.md",
-    f"{TEMPLATES_DIR}/playbook.md",
-    f"{TEMPLATES_DIR}/concept.md",
-    f"{TEMPLATES_DIR}/kit.md",
-)
-_VAULT_MARKERS = tuple(
-    f"{directory}/.gitkeep" for directory in (*KNOWLEDGE_DIRECTORIES, KIT_ASSETS_DIR)
-)
+_DISPLAY_ASSETS = ("INDEX.md", "治理看板.base")
+VAULT_ASSETS = (*_DISPLAY_ASSETS, *(f"{TEMPLATES_DIR}/{kind}.md" for kind in FORMAL_DIRECTORIES.values()))
 
 
 def _read_git_marker(vault: Path, path: Path) -> bytes:
@@ -104,13 +95,7 @@ def _preflight(paths: RuntimePaths) -> None:
     for config in protected_host_paths():
         if any(_overlap(root, config) for root in (paths.state_root, paths.vault_root)):
             raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Workspace overlaps host configuration: {config}")
-    vault = paths.vault_root
-    check_directory(vault)
-    for directory in _VAULT_DIRS:
-        check_real_directory(vault / directory)
-    for name in (".gitignore", *_VAULT_MARKERS, *VAULT_ASSETS):
-        vault_file_exists(vault, name)
-    has_valid_git_repository(vault)
+    check_directory(paths.vault_root)
 
 
 def check_real_directory(path: Path) -> None:
@@ -124,33 +109,9 @@ def check_real_directory(path: Path) -> None:
 
 def vault_file_exists(vault: Path, name: str) -> bool:
     mode = existing_path_mode(vault, name)
-    if mode is not None and not stat.S_ISREG(mode):
+    if mode is not None and (not stat.S_ISREG(mode) or (vault / name).is_symlink()):
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a regular file: {vault / name}")
     return mode is not None
-
-
-def _init_vault_files(vault: Path) -> None:
-    for directory in _VAULT_DIRS:
-        path = vault / directory
-        path.mkdir(exist_ok=True)
-        check_real_directory(path)
-
-    for name in (".gitignore", *_VAULT_MARKERS, *VAULT_ASSETS):
-        if vault_file_exists(vault, name):
-            continue
-        relative = Path(name)
-        if name == ".gitignore":
-            contents = _VAULT_IGNORE
-        elif relative.name == ".gitkeep":
-            contents = ""
-        else:
-            contents = (_VAULT_ASSETS_ROOT / relative).read_text(encoding="utf-8")
-        try:
-            atomic_create_text(vault, name, contents)
-        except FileExistsError:
-            # A concurrent writer may have supplied the asset after our check.
-            if not vault_file_exists(vault, name):
-                raise
 
 
 def _init_git(vault: Path) -> None:
@@ -187,95 +148,20 @@ def _init_git(vault: Path) -> None:
 
 def init_workspace(*, tools_root: Optional[str] = None) -> WorkspaceConfig:
     """Initialize a local workspace or reuse its existing Vault binding."""
-    try:
-        paths = resolve_runtime_paths()
-        if tools_root is not None:
-            validate_tools_root(tools_root, state_root=paths.state_root, vault_root=paths.vault_root)
-        _preflight(paths)
-        paths.state_root.mkdir(parents=True, exist_ok=True)
-
-        with lock_directory(paths.state_root) as state_lock:
-            # A competing init may have bound the state while we waited.
-            paths = resolve_runtime_paths(state_lock=state_lock)
-            validated_tools_root = None
-            if tools_root is not None:
-                validated_tools_root = validate_tools_root(
-                    tools_root, state_root=paths.state_root, vault_root=paths.vault_root
-                )
-            _preflight(paths)
-            return _initialize_workspace(paths, tools_root=validated_tools_root)
-    except (OSError, UnicodeError) as error:
-        raise MemKBError("INIT_FAILED", f"Workspace initialization failed: {error}") from error
+    return _deliver(home=None, tools_root=tools_root).config
 
 
-def _prepare_tools_root_update(paths: RuntimePaths, tools_root: Path) -> Optional[dict]:
-    try:
-        contents = regular_contents(paths.state_root / "config.json")
-    except MemKBError as error:
-        if error.code != "PATH_BOUNDARY_VIOLATION":
-            raise
-        raise MemKBError(error.code, "Workspace configuration path is unsafe") from None
-    except OSError:
-        raise MemKBError("INIT_FAILED", "Could not read workspace configuration") from None
-    if contents is None:
-        raise MemKBError("CONFIG_CONFLICT", "Workspace binding changed during initialization")
-    try:
-        data = json.loads(contents)
-    except (ValueError, RecursionError):
-        raise MemKBError("INVALID_CONFIG", "Invalid workspace configuration") from None
-    if not isinstance(data, dict):
-        raise MemKBError("INVALID_CONFIG", "Invalid workspace configuration")
-
-    existing = data.get("tools_root")
-    if existing is None:
-        data["tools_root"] = str(tools_root)
-        return data
-    try:
-        bound_root = validate_tools_root(existing, state_root=paths.state_root, vault_root=paths.vault_root)
-    except MemKBError:
-        raise MemKBError("CONFIG_CONFLICT", "Workspace already has an invalid tools_root configured") from None
-    if not same_path(bound_root, tools_root):
-        raise MemKBError("CONFIG_CONFLICT", "Workspace is already bound to a different tools_root")
-    return None
-
-
-def _initialize_workspace(paths: RuntimePaths, *, tools_root: Optional[Path] = None) -> WorkspaceConfig:
-    config = paths.config
-    config_update = None
-    if config is not None and tools_root is not None:
-        config_update = _prepare_tools_root_update(paths, tools_root)
-
-    paths.vault_root.mkdir(parents=True, exist_ok=True)
-    _init_git(paths.vault_root)
-    _init_vault_files(paths.vault_root)
-    if tools_root is None:
-        return config if config is not None else publish_workspace_config(paths)
-    if config is not None and config_update is None:
-        return config
-
-    try:
-        if config is None:
-            return publish_workspace_config(paths, tools_root=str(tools_root))
-        atomic_replace_text(
-            paths.state_root, "config.json", json.dumps(config_update, ensure_ascii=False, indent=2) + "\n"
-        )
-    except MemKBError as error:
-        if error.code != "PATH_BOUNDARY_VIOLATION":
-            raise
-        raise MemKBError(error.code, "Workspace configuration path is unsafe") from None
-    except (OSError, UnicodeError):
-        raise MemKBError("INIT_FAILED", "Could not write workspace configuration") from None
-    return replace(config, tools_root=config_update["tools_root"])
-
-
-# Exact bytes from the published V1.0.0 skeleton (f44f201).
+# Published V1.0.0 skeleton (f44f201). The additional two digests are identical
+# across the V1.1.0 through V1.3.1 releases.
 _ORIGINAL_ASSET_HASHES = {
-    "INDEX.md": "137db1a12c640827d0df04874481e5d154e019a590be9a7eff2969790352c0d8",
-    "_templates/concept.md": "eb907176f99a6c73c8b55b1673335d4155da4e95872ce90d872fb52a9d5174a3",
-    "_templates/decision.md": "1d22049e326e915e421fb266c24646ff90500ed75e32ae15abd568952c16e188",
-    "_templates/playbook.md": "a043fd7f21c072e05204123f1d247cd43e13c4a8bb5587f22464ccd72d10ad22",
-    "_templates/research.md": "6810c5f2ed344aa4ea5eaa99be338bd4ccb808adb0f4d83bb8842f4db0b6be63",
-    "治理看板.base": "607d624d7d466ab0e1ce319a5c48c48ec604a90e4f58457f453502b9704cd2ee",
+    "INDEX.md": ("34e1de50ba7b206c3418c41a353e04ce6b4709d8c592a3c6dfeb2d2c7fab5d16",
+                 "137db1a12c640827d0df04874481e5d154e019a590be9a7eff2969790352c0d8"),
+    "_templates/concept.md": ("eb907176f99a6c73c8b55b1673335d4155da4e95872ce90d872fb52a9d5174a3",),
+    "_templates/decision.md": ("1d22049e326e915e421fb266c24646ff90500ed75e32ae15abd568952c16e188",),
+    "_templates/playbook.md": ("a043fd7f21c072e05204123f1d247cd43e13c4a8bb5587f22464ccd72d10ad22",),
+    "_templates/research.md": ("6810c5f2ed344aa4ea5eaa99be338bd4ccb808adb0f4d83bb8842f4db0b6be63",),
+    "治理看板.base": ("7a1773fd4bdcd609c3b7397207ad9027ff496c15868efa0f3d46e4037a140b3d",
+                    "607d624d7d466ab0e1ce319a5c48c48ec604a90e4f58457f453502b9704cd2ee"),
 }
 
 
@@ -286,12 +172,28 @@ class InstallStep:
     reason: str
     content: Optional[bytes] = None
     original: Optional[bytes] = None
+    link_target: Optional[Path] = None
+    backup: Optional[Path] = None
 
 
 @dataclass(frozen=True)
 class InstallReport:
     steps: list
     trigram: dict
+    config: Optional[WorkspaceConfig] = None
+
+
+@dataclass(frozen=True)
+class _InstallPlan:
+    directories: dict
+    prepare: list
+    binding: InstallStep
+    finish: list
+    tools_root: Optional[str]
+    missing: list
+
+    def steps(self):
+        return [*self.prepare, self.binding, *self.finish]
 
 
 def home_path() -> Path:
@@ -403,40 +305,41 @@ def _copy_step(path: Path, content: bytes, reason: str) -> InstallStep:
     if current is None:
         return InstallStep("create", path, reason, content)
     if current == content:
-        return InstallStep("skip", path, "already matches")
+        return InstallStep("skip", path, f"already matches {reason}", original=current)
     raise MemKBError("INSTALL_CONFLICT", f"Existing file conflicts with {reason}: {path}")
 
 
-def _asset_steps(paths: RuntimePaths, upgrade: bool):
+def _asset_steps(paths: RuntimePaths, names, upgrade: bool):
     vault = paths.vault_root
-    for name in VAULT_ASSETS:
+    for name in names:
         asset = vault / name
-        payload = (_VAULT_ASSETS_ROOT / name).read_bytes()
+        payload = (VAULT_ASSETS_ROOT / name).read_bytes()
+        vault_file_exists(vault, name)
         previous = regular_contents(asset)
         if previous is None:
-            yield InstallStep("create", asset, "initialize system asset")
+            yield InstallStep("create", asset, "initialize system asset", payload)
         elif previous == payload:
             yield InstallStep("skip", asset, "current system asset")
         elif not upgrade:
             yield InstallStep("skip", asset, "preserve existing asset")
         else:
             digest = sha256(previous).hexdigest()
-            if digest == _ORIGINAL_ASSET_HASHES.get(name):
+            if digest in _ORIGINAL_ASSET_HASHES.get(name, ()):
                 directory = paths.state_root / "backups/template-assets"
                 _require_real_directories(paths.state_root, directory)
                 backup = directory / f"{digest}-{asset.name}"
                 yield _copy_step(backup, previous, "backup of original system asset")
-                yield InstallStep("replace", asset, "upgrade backed-up system asset", payload, previous)
+                yield InstallStep("replace", asset, "upgrade backed-up system asset", payload, previous,
+                                  backup=backup)
             else:
                 version = TEMPLATE_VERSION
                 current_digest = sha256(payload).hexdigest()[:12]
                 reference = asset.with_name(f"{asset.stem}.memkb-{version}-{current_digest}{asset.suffix}")
                 yield InstallStep("skip", asset, "preserve customized or unrecognized asset")
-                yield _copy_step(reference, payload, "reference for customized asset")
+                yield _copy_step(reference, payload, "reference for customized asset, merge manually")
 
 
-def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
-    _preflight(paths)
+def _host_steps(paths, home, release_entry, sync_skill):
     if sys.version_info < (3, 9) or shutil.which("git") is None:
         raise MemKBError("INSTALL_PREREQUISITE", "Installing memKB requires Python 3.9 or later and Git")
     entry, skill = install_targets(home)
@@ -447,58 +350,195 @@ def _install_plan(paths: RuntimePaths, home: Path, upgrade: bool) -> list:
         if any(_overlap(config, path) for config in protected_host_paths()):
             raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Install target overlaps host configuration: {path}")
 
-    steps = [_link_step(entry), _copy_step(skill, SKILL_SOURCE.read_bytes(), "bundled memory-kb Skill")]
-    directories = (
-        paths.state_root, paths.vault_root,
-        *(paths.vault_root / name for name in _VAULT_DIRS),
+    if release_entry is None:
+        yield _link_step(entry)
+    elif entry.exists() and not entry.is_symlink():
+        raise MemKBError("INSTALL_CONFLICT", f"Refusing to replace a non-link command: {entry}")
+    elif entry.is_symlink() and entry.resolve() == release_entry:
+        yield InstallStep("skip", entry, "already linked to this release")
+    else:
+        yield InstallStep("link", entry, f"switch to {release_entry}", link_target=release_entry)
+
+    payload = SKILL_SOURCE.read_bytes()
+    previous = regular_contents(skill)
+    if previous is None or previous == payload:
+        yield _copy_step(skill, payload, "bundled memory-kb Skill")
+    elif sync_skill:
+        directory = paths.state_root / "backups"
+        _require_real_directories(paths.state_root, directory)
+        backup = directory / f"SKILL.md.pre-{TEMPLATE_VERSION}-{sha256(previous).hexdigest()}.bak"
+        yield _copy_step(backup, previous, "backup before Skill sync")
+        yield InstallStep("replace", skill, "sync bundled memory-kb Skill", payload, previous, backup=backup)
+    else:
+        source = release_entry.parents[1] / SKILL_SOURCE.relative_to(_REPO) if release_entry else SKILL_SOURCE
+        yield InstallStep("skip", skill, f"preserve existing Skill, merge {source} manually or use --sync-skill. "
+                          "Older rules may ignore invocation modes")
+
+
+def _case_step(paths, upgrade, adopt, *, preview):
+    vault = paths.vault_root
+    if adopt is not None and (not upgrade or not Path(adopt).is_absolute() or Path(adopt).resolve() != vault):
+        raise MemKBError("INSTALL_CONFLICT", f"--adopt-existing-cases requires --upgrade-templates and {vault}")
+    if paths.config is not None and (not upgrade or CASE_DIRECTORY in knowledge_directories(paths.config)):
+        return None
+    directory = vault / CASE_DIRECTORY
+    check_real_directory(directory)
+    try:
+        with os.scandir(directory) as entries:
+            names = [entry.name for entry in entries]
+    except FileNotFoundError:
+        return None
+    if not names:
+        return None
+    if ".gitkeep" in names:
+        vault_file_exists(vault, f"{CASE_DIRECTORY}/.gitkeep")
+    if names == [".gitkeep"]:
+        marker = (directory / ".gitkeep").lstat()
+        if stat.S_ISREG(marker.st_mode) and marker.st_size == 0:
+            return None
+    impact = (
+        f"{len(names)} direct entries. The entire directory and its subdirectories will be indexed. "
+        "Valid notes without status may appear in default searches. Move excluded material before previewing."
     )
-    for directory in directories:
-        steps.append(InstallStep("skip" if directory.exists() else "create", directory, "workspace directory"))
-    git = paths.vault_root / ".git"
-    steps.append(InstallStep("skip" if has_valid_git_repository(paths.vault_root) else "create", git, "local Vault Git"))
-    for name in (".gitignore", *_VAULT_MARKERS):
-        exists = vault_file_exists(paths.vault_root, name)
-        steps.append(InstallStep("skip" if exists else "create", paths.vault_root / name, "Vault marker"))
-    steps.extend(_asset_steps(paths, upgrade))
-    config_path = paths.state_root / "config.json"
+    if adopt is None:
+        impact += f' Preview with install --dry-run --upgrade-templates, then use --adopt-existing-cases "{vault}".'
+        if not preview:
+            raise MemKBError("INSTALL_CONFLICT", f"Confirmation required for {directory}. {impact}")
+    return InstallStep("confirm" if adopt is None else "adopt", directory, impact)
+
+
+def _binding_step(paths, tools_root, upgrade):
+    path = paths.state_root / "config.json"
     if paths.config is None:
-        steps.append(InstallStep("create", config_path, "bind state to Vault"))
-    elif upgrade and paths.config.template_version != TEMPLATE_VERSION:
-        previous = regular_contents(config_path)
-        if previous is None:
-            raise MemKBError("INSTALL_CONFLICT", f"Workspace binding changed: {config_path}")
-        contents = json.loads(previous)
-        contents.update(
+        return InstallStep("create", path, f"bind state to Vault with templates {TEMPLATE_VERSION}")
+    previous = regular_contents(path)
+    if previous is None:
+        raise MemKBError("CONFIG_CONFLICT", f"Workspace binding changed: {path}")
+    data = json.loads(previous)
+    changed = False
+    if tools_root is not None:
+        if data.get("tools_root") is None:
+            data["tools_root"] = tools_root
+            changed = True
+        else:
+            try:
+                bound = validate_tools_root(
+                    data["tools_root"], state_root=paths.state_root, vault_root=paths.vault_root
+                )
+            except MemKBError:
+                raise MemKBError("CONFIG_CONFLICT", "Workspace has an invalid tools_root configured") from None
+            if not same_path(bound, Path(tools_root)):
+                raise MemKBError("CONFIG_CONFLICT", "Workspace is already bound to a different tools_root")
+    if upgrade and paths.config.template_version != TEMPLATE_VERSION:
+        data.update(
             template_version=TEMPLATE_VERSION,
             updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         )
-        payload = (json.dumps(contents, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        steps.append(InstallStep("replace", config_path, "record template delivery version", payload, previous))
-    else:
-        steps.append(InstallStep("skip", config_path, "preserve workspace binding"))
-    return steps
+        changed = True
+    version = data["template_version"]
+    if not changed:
+        return InstallStep("skip", path, f"preserve workspace binding {version}", original=previous)
+    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return InstallStep("replace", path, f"update binding {paths.config.template_version} to {version}", payload, previous)
+
+
+def _directory_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a real directory: {path}")
+    return info.st_dev, info.st_ino
+
+
+def _install_plan(paths, *, home, tools_root, upgrade, adopt, sync_skill, release_entry,
+                  preview, state_lock=None, created_state=False):
+    if tools_root is not None:
+        tools_root = str(validate_tools_root(tools_root, state_root=paths.state_root, vault_root=paths.vault_root))
+    _preflight(paths)
+    vault = paths.vault_root
+    enabled = knowledge_directories(paths.config)
+    target = knowledge_directories(None) if upgrade else enabled
+    directories = {}
+    prepare = []
+    for directory in (paths.state_root, vault, *(vault / name for name in (
+        *target, TEMPLATES_DIR, ASSETS_ROOT, KIT_ASSETS_DIR
+    ))):
+        identity = _directory_identity(directory)
+        directories[directory] = identity
+        create = identity is None or (created_state and directory == paths.state_root)
+        prepare.append(InstallStep("create" if create else "skip", directory, "workspace directory"))
+        if directory == vault:
+            action = "skip" if has_valid_git_repository(vault) else "create"
+            prepare.append(InstallStep(action, vault / ".git", "local Vault Git"))
+
+    missing = [name for name in enabled if directories[vault / name] is None] if paths.config else []
+    if missing:
+        kb_draft.check_missing_directories(paths, missing, state_lock=state_lock)
+    case_step = _case_step(paths, upgrade, adopt, preview=preview)
+    if case_step:
+        prepare.insert(0, case_step)
+
+    for name in (".gitignore", *(f"{name}/.gitkeep" for name in (*target, KIT_ASSETS_DIR))):
+        exists = vault_file_exists(vault, name)
+        content = _VAULT_IGNORE.encode() if name == ".gitignore" else b""
+        prepare.append(InstallStep("skip" if exists else "create", vault / name, "Vault marker",
+                                   None if exists else content))
+
+    # Only templates, backups and markers may be published before activation.
+    templates = [f"{TEMPLATES_DIR}/{kind}.md" for name, kind in FORMAL_DIRECTORIES.items() if name in target]
+    update = upgrade or paths.config is None
+    prepare.extend(_asset_steps(paths, templates, update))
+    binding = _binding_step(paths, tools_root, upgrade)
+    finish = []
+    if CASE_DIRECTORY in target:
+        for step in _asset_steps(paths, _DISPLAY_ASSETS, update):
+            (prepare if paths.state_root in step.path.parents else finish).append(step)
+    if home is not None:
+        finish.extend(_host_steps(paths, home, release_entry, sync_skill))
+    return _InstallPlan(directories, prepare, binding, finish, tools_root, missing)
 
 
 def _apply_install_step(paths: RuntimePaths, home: Path, step: InstallStep) -> None:
     if step.action == "link":
         with ensure_private_directory(home, step.path.parent) as parent:
+            if step.link_target:
+                if not os.access(step.link_target, os.X_OK):
+                    raise MemKBError("INSTALL_CONFLICT", f"Release command missing: {step.link_target}")
+                temporary = f".memkb-{uuid4().hex}"
+                os.symlink(step.link_target, temporary, dir_fd=parent)
+                try:
+                    if step.path.exists() and not step.path.is_symlink():
+                        raise MemKBError("INSTALL_CONFLICT", f"Command changed: {step.path}")
+                    os.replace(temporary, step.path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                finally:
+                    try:
+                        os.unlink(temporary, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
+                return
             try:
                 os.symlink(COMMAND_SOURCE, step.path.name, dir_fd=parent)
             except FileExistsError:
                 _link_step(step.path)
         return
     if step.content is None:
+        if step.original is not None and regular_contents(step.path) != step.original:
+            raise MemKBError("INSTALL_CONFLICT", f"File changed after preview: {step.path}")
         return
     root = next(directory for directory in (paths.state_root, paths.vault_root, home) if directory in step.path.parents)
     _require_real_directories(root, step.path.parent)
     name = str(step.path.relative_to(root))
     contents = step.content.decode("utf-8")
     if step.action == "create":
-        with ensure_private_directory(root, step.path.parent):
-            try:
-                atomic_create_text(root, name, contents)
-            except FileExistsError:
-                _copy_step(step.path, step.content, step.reason)
+        if root != paths.vault_root:
+            with ensure_private_directory(root, step.path.parent):
+                pass
+        try:
+            atomic_create_text(root, name, contents)
+        except FileExistsError:
+            _copy_step(step.path, step.content, step.reason)
     elif step.action == "replace":
         if root == paths.state_root and name == "config.json":
             if regular_contents(step.path) != step.original:
@@ -506,6 +546,9 @@ def _apply_install_step(paths: RuntimePaths, home: Path, step: InstallStep) -> N
             # The state lock serializes writers. Keep the original binding visible until publication.
             atomic_replace_text(root, name, contents)
         else:
+            _require_real_directories(paths.state_root, step.backup.parent)
+            if regular_contents(step.backup) != step.original:
+                raise MemKBError("INSTALL_CONFLICT", f"Backup changed before replacement: {step.backup}")
             _publish_upgrade(root, step, contents)
 
 
@@ -554,36 +597,109 @@ def _publish_upgrade(root: Path, step: InstallStep, contents: str) -> None:
                     raise
 
 
-def install_workspace(*, dry_run=False, upgrade_templates=False) -> InstallReport:
-    """Preview or perform the same preflighted installation."""
+def _verify_binding(paths, plan, descriptor, upgrade, adopt):
+    if (resolve_runtime_paths(state_lock=descriptor) != paths
+            or regular_contents(plan.binding.path) != plan.binding.original):
+        raise MemKBError("CONFIG_CONFLICT", f"Workspace binding changed: {plan.binding.path}")
+    for directory, expected in plan.directories.items():
+        if expected is None or _directory_identity(directory) != expected:
+            raise MemKBError("INSTALL_CONFLICT", f"Workspace directory changed: {directory}")
+    for step in plan.prepare:
+        if step.path in plan.directories or step.path == paths.vault_root / ".git":
+            continue
+        if not step.path.is_file() or step.path.is_symlink():
+            raise MemKBError("INSTALL_CONFLICT", f"Prepared file changed: {step.path}")
+    _case_step(paths, upgrade, adopt, preview=False)
+
+
+def _execute(paths, plan, descriptor, *, home, upgrade, adopt):
+    vault = paths.vault_root
+    completed = []
+    try:
+        for step in plan.steps():
+            path = step.path
+            if path in plan.directories:
+                if step.action in ("confirm", "adopt"):
+                    continue
+                identity = plan.directories[path]
+                if identity is None:
+                    path.mkdir(parents=path == vault)
+                    plan.directories[path] = _directory_identity(path)
+                elif _directory_identity(path) != identity:
+                    raise MemKBError("INSTALL_CONFLICT", f"Directory changed: {path}")
+            elif path == vault / ".git":
+                _init_git(vault)
+            elif step is plan.binding:
+                _verify_binding(paths, plan, descriptor, upgrade, adopt)
+                if paths.config is None:
+                    publish_workspace_config(paths, tools_root=plan.tools_root)
+                else:
+                    _apply_install_step(paths, home, step)
+            else:
+                _apply_install_step(paths, home, step)
+            if step.action != "skip":
+                completed.append(str(path))
+        return resolve_runtime_paths(state_lock=descriptor).config
+    except (MemKBError, OSError, ValueError) as error:
+        # A failed syscall does not prove that the binding is still the old one.
+        try:
+            config = resolve_runtime_paths(state_lock=descriptor).config
+            version = config.template_version if config else "unbound"
+        except (MemKBError, OSError):
+            version = "unknown"
+        code = "INIT_FAILED" if home is None else "INSTALL_FAILED"
+        details = {}
+        if isinstance(error, MemKBError):
+            code, details = error.code, error.details
+        raise MemKBError(
+            code, f"{error}. Failed at {path}. Active template version: {version}. "
+                  "Check the files, preview again and retry to finish remaining steps.",
+            completed=completed, failed_path=str(path), template_version=version, **details,
+        ) from error
+
+
+def _deliver(*, home, tools_root=None, dry_run=False, upgrade_templates=False,
+             adopt_existing_cases=None, sync_skill=False, release_entry=None):
+    options = dict(home=home, tools_root=tools_root, upgrade=upgrade_templates,
+                   adopt=adopt_existing_cases, sync_skill=sync_skill, release_entry=release_entry)
     try:
         paths = resolve_runtime_paths()
-        home = home_path()
-        trigram = run_checked(_check_trigram)
-        steps = _install_plan(paths, home, upgrade_templates)
+        plan = _install_plan(paths, preview=dry_run, **options)
+        trigram = run_checked(_check_trigram) if home else {}
         if dry_run:
-            return InstallReport(steps, trigram)
+            return InstallReport(plan.steps(), trigram, paths.config)
+
         try:
             paths.state_root.mkdir(parents=True)
             created_state = True
         except FileExistsError:
             created_state = False
-        with lock_directory(paths.state_root) as descriptor:
-            paths = resolve_runtime_paths(state_lock=descriptor)
-            steps = _install_plan(paths, home, upgrade_templates)
-            if created_state:
-                steps = [
-                    InstallStep("create", step.path, step.reason) if step.path == paths.state_root else step
-                    for step in steps
-                ]
-            _initialize_workspace(paths)
-            for step in steps:
-                _apply_install_step(paths, home, step)
-        return InstallReport(steps, trigram)
+        with ExitStack() as stack:
+            guard_drafts = paths.config is not None and (upgrade_templates or bool(plan.missing))
+            if guard_drafts:
+                stack.enter_context(kb_draft.draft_lock(paths))
+            descriptor = stack.enter_context(lock_directory(paths.state_root))
+            current = resolve_runtime_paths(state_lock=descriptor)
+            if current != paths:
+                raise MemKBError("CONFIG_CONFLICT", "Workspace changed while waiting. Preview and retry.")
+            plan = _install_plan(current, preview=False, state_lock=descriptor,
+                                 created_state=created_state, **options)
+            if plan.missing and not guard_drafts:
+                raise MemKBError("INSTALL_CONFLICT", "A knowledge directory disappeared. Preview and retry.")
+            config = _execute(current, plan, descriptor, home=home, upgrade=upgrade_templates,
+                              adopt=adopt_existing_cases)
+        return InstallReport(plan.steps(), trigram, config)
     except (OSError, RuntimeError, ValueError) as error:
-        raise MemKBError("INSTALL_FAILED", f"Installation failed: {error}") from error
+        code = "INIT_FAILED" if home is None else "INSTALL_FAILED"
+        raise MemKBError(code, f"Workspace installation failed: {error}") from error
 
 
+def install_workspace(*, dry_run=False, upgrade_templates=False, adopt_existing_cases=None,
+                      sync_skill=False, tools_root=None, release_entry=None) -> InstallReport:
+    """Install from a checkout or a staged release using the same workspace plan."""
+    return _deliver(home=home_path(), dry_run=dry_run, upgrade_templates=upgrade_templates,
+                    adopt_existing_cases=adopt_existing_cases, sync_skill=sync_skill,
+                    tools_root=tools_root, release_entry=release_entry)
 
 
 def run_checked(check, *args):

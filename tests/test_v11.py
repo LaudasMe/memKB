@@ -91,8 +91,8 @@ class V11AcceptanceTests(unittest.TestCase):
         return raised.exception.details
 
     def test_at_v11_01_default_templates_write_and_section_read(self):
-        self.assertEqual("1.3.1", __version__)
-        self.assertEqual("1.1.0", TEMPLATE_VERSION)
+        self.assertEqual("1.4.0", __version__)
+        self.assertEqual("1.4.0", TEMPLATE_VERSION)
         bodies = {
             "research": "## 结论\n先写结论。\n\n## 额外补充\n附加说明。\n\n## 调研问题\n验证乱序。\n\n## 发现与证据\n数据齐备。\n",
             "decision": COMPLIANT_BODIES["decision"],
@@ -351,7 +351,7 @@ class V11AcceptanceTests(unittest.TestCase):
         self.assertFalse(note.default_visible)
 
         mapped = kb_map()
-        self.assertEqual({"research", "decision", "playbook", "concept", "kit"}, set(mapped["types"]))
+        self.assertEqual({"research", "decision", "playbook", "concept", "kit", "case"}, set(mapped["types"]))
         self.assertEqual([], kb_search(query="secretword")["results"])
         self.assertEqual(["_assets/kits/secret-doc.md"], ops_doctor.doctor()["kit_assets"]["orphan_assets"])
 
@@ -706,11 +706,11 @@ class V11AcceptanceTests(unittest.TestCase):
         tools = {t["name"]: t for t in listed["result"]["tools"]}
         self.assertEqual(10, len(tools))
         self.assertEqual(
-            ["research", "decision", "playbook", "concept", "kit"],
+            ["research", "decision", "playbook", "concept", "kit", "case"],
             tools["kb_write_draft"]["inputSchema"]["properties"]["doc_type"]["enum"],
         )
         self.assertEqual(
-            ["research", "decision", "playbook", "concept", "kit"],
+            ["research", "decision", "playbook", "concept", "kit", "case"],
             tools["kb_search"]["inputSchema"]["properties"]["doc_type"]["enum"],
         )
         self.assertIn("kit=", tools["kb_write_draft"]["inputSchema"]["properties"]["body_md"]["description"])

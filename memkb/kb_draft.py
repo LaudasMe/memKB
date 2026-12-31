@@ -19,7 +19,10 @@ from uuid import uuid4
 
 from . import db, kb_resources, kb_store
 from .kb_parser import (
+    CASE_DIRECTORY,
     FORMAL_DIRECTORIES,
+    INVOCATION_MODES,
+    knowledge_directories,
     INBOX,
     validate_body_against_template,
     validate_kit_asset_rel_path,
@@ -83,7 +86,9 @@ def _validate_shape(request_id, payload):
     for field in ("title", "summary", "body_md"):
         _require_text(field, payload[field])
     if payload["doc_type"] not in FORMAL_DIRECTORIES.values():
-        raise MemKBError("INVALID_ARGUMENT", "doc_type must be research, decision, playbook, concept or kit")
+        raise MemKBError("INVALID_ARGUMENT", "Unsupported knowledge type")
+    if payload["invocation_mode"] is not None and payload["invocation_mode"] not in INVOCATION_MODES:
+        raise MemKBError("INVALID_ARGUMENT", "Unsupported invocation_mode")
     tags = payload["tags"]
     if not isinstance(tags, list) or not tags:
         raise MemKBError("INVALID_ARGUMENT", "tags must be a nonempty array of strings")
@@ -222,10 +227,10 @@ def _validate_body_against_vault_template(paths: RuntimePaths, payload: dict, *,
             "duplicate_sections": check["duplicate_sections"],
             "expected_sections": check["expected_sections"],
             "template_rel_path": template_rel_path,
+            "retry_with_new_request_id": pending_unwritten,
         }
         message = f"Draft body does not match required H2 sections from {template_rel_path}"
         if pending_unwritten:
-            details["retry_with_new_request_id"] = True
             message += "; use a new request_id after fixing the draft"
         raise MemKBError("INVALID_ARGUMENT", message, **details)
 
@@ -331,6 +336,71 @@ def _check_database(paths):
     for suffix in ("-wal", "-shm", "-journal"):
         _private_file(paths.state_root, DRAFT_DATABASE + suffix)
     return exists
+
+
+def _missing_directory_error(missing):
+    return MemKBError(
+        "VAULT_UNAVAILABLE",
+        "Restore original files in missing directories before retrying the same request ID "
+        "and all original arguments: " + ", ".join(missing),
+        missing_directories=list(missing),
+    )
+
+
+def _stored_response(row):
+    """Validate persisted publication evidence before using it to decide a retry."""
+    try:
+        data = json.loads(row["response_json"])
+        path = row["initial_rel_path"]
+        if (
+            not isinstance(data, dict) or not _NOTE_ID.fullmatch(row["note_id"])
+            or not re.fullmatch(r"[0-9a-f]{64}", row["payload_hash"])
+            or not re.fullmatch(rf"{INBOX}/[^/]+[.]md", path)
+            or not row["request_id"].strip()
+            or not isinstance(row["created_at"], str) or not re.match(r"^\d{4}-\d{2}-\d{2}T", row["created_at"])
+        ):
+            raise ValueError
+        if row["write_state"] == "WRITTEN":
+            if (data.get("saved") is not True or data.get("note_id") != row["note_id"]
+                    or not isinstance(data.get("indexed"), bool) or not isinstance(data.get("rel_path"), str)
+                    or not data["rel_path"] or data["indexed"] != row["indexed"]):
+                raise ValueError
+        elif row["write_state"] == "PENDING_WRITE" and data:
+            staging = data["staging"]
+            identity = staging["identity"]
+            if (not _STAGING_NAME.fullmatch(staging["name"]) or not isinstance(identity, list)
+                    or len(identity) != 3 or any(type(v) is not int for v in identity[:2])
+                    or not isinstance(data.get("warnings", []), list)):
+                raise ValueError
+        return data
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as error:
+        raise MemKBError("KB_DEGRADED", "Invalid draft request record") from error
+
+
+def check_missing_directories(paths, missing_directories, *, state_lock=None):
+    """Guard repairs using the same registration that precedes publication."""
+    if not missing_directories:
+        return
+    try:
+        result = db.read_snapshot(
+            paths.state_root, DRAFT_DATABASE,
+            (("PRAGMA quick_check", ()), ("SELECT * FROM draft_idempotency WHERE write_state != 'WRITTEN'", ())),
+            state_lock=state_lock, require_private=True,
+        )
+        if result is None:
+            return
+        integrity, rows = result
+        if integrity != [{"quick_check": "ok"}]:
+            raise sqlite3.DatabaseError("Draft integrity check failed")
+        for row in rows:
+            if row["write_state"] != "PENDING_WRITE":
+                raise MemKBError("KB_DEGRADED", "Unknown draft request state")
+            # Before _save_staging there can be no published link. After it,
+            # even a single remaining link can be an editor-replaced original.
+            if _stored_response(row):
+                raise _missing_directory_error(missing_directories)
+    except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError) as error:
+        raise MemKBError("KB_DEGRADED", "Cannot check pending drafts before directory repair") from error
 
 
 def _request(paths, request_id):
@@ -478,7 +548,7 @@ def _markdown(note_id, date, payload):
         "status": "draft", "tags": payload["tags"], "updated_at": date,
         "summary": payload["summary"], "sources": payload["sources"],
     }
-    for field in ("source_note", "supersedes"):
+    for field in ("source_note", "supersedes", "invocation_mode"):
         if payload[field] is not None:
             fields[field] = payload[field]
     if payload["doc_type"] == "kit":
@@ -685,15 +755,16 @@ def _has_publication_evidence(paths, row, snapshot, staging):
         return True
 
 
-def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row):
+def _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row, stored):
     reserved_here = row is None
     snapshot = None
     staging = None
     if row is not None:
         snapshot = kb_store.scan_vault(paths, stable=True)
         paths = _workspace(paths, state_fd=state_fd)
+        if snapshot.missing_directories:
+            raise _missing_directory_error(snapshot.missing_directories)
         rel_path = _recovery_path(paths, snapshot, row["note_id"])
-        stored = json.loads(row["response_json"])
         staging = stored.get("staging")
         if rel_path is not None:
             if staging is not None:
@@ -760,7 +831,7 @@ def kb_write_draft(
     tags: list, sources: Optional[list] = None, source_note: Optional[str] = None,
     supersedes: Optional[str] = None, template_files: Optional[list] = None,
     file_format: Optional[str] = None, template_version: Optional[str] = None,
-    tool_entrypoint: Optional[str] = None,
+    tool_entrypoint: Optional[str] = None, invocation_mode: Optional[str] = None,
     paths: Optional[RuntimePaths] = None,
 ) -> dict:
     """Save, recover or replay a draft request in the configured Vault."""
@@ -770,6 +841,7 @@ def kb_write_draft(
         "source_note": source_note, "supersedes": supersedes,
         "template_files": template_files, "file_format": file_format,
         "template_version": template_version, "tool_entrypoint": tool_entrypoint,
+        "invocation_mode": invocation_mode,
     }
     _validate_shape(request_id, payload)
     hash_payload = {
@@ -782,29 +854,38 @@ def kb_write_draft(
         hash_payload["template_version"] = template_version
     if doc_type == "playbook" and tool_entrypoint is not None:
         hash_payload["tool_entrypoint"] = tool_entrypoint
+    if invocation_mode is not None:
+        hash_payload["invocation_mode"] = invocation_mode
     canonical = json.dumps(hash_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload_hash = sha256(canonical.encode("utf-8")).hexdigest()
 
     paths = _workspace(paths)
+    if doc_type == FORMAL_DIRECTORIES[CASE_DIRECTORY] and CASE_DIRECTORY not in knowledge_directories(paths.config):
+        raise MemKBError("VAULT_UNAVAILABLE", "Upgrade Vault templates before saving cases")
     try:
-        if not _check_database(paths):
-            _validate_sources(payload)
-            _validate_body_against_vault_template(paths, payload)
-            _validate_kit_assets_for_draft(paths, payload)
-            _validate_tool_entrypoint_for_draft(paths, payload)
+        # A shared state lock excludes the first reservation while preflighting
+        # an empty workspace. Invalid first requests leave no lock file behind.
+        with db.state_access(paths.state_root, shared=True) as descriptor:
+            _workspace(paths, state_fd=descriptor)
+            if not _check_database(paths):
+                _validate_sources(payload)
+                _validate_body_against_vault_template(paths, payload)
+                _validate_kit_assets_for_draft(paths, payload)
+                _validate_tool_entrypoint_for_draft(paths, payload)
         # Draft lock first, then index lock only during sync. No state directory
         # lock or SQLite write transaction spans a scan or Vault file write.
         with draft_lock(paths) as state_fd:
             paths = _workspace(paths, state_fd=state_fd)
             row = _request(paths, request_id)
+            response = _stored_response(row) if row is not None else None
             if row is not None:
                 if row["payload_hash"] != payload_hash:
                     raise MemKBError("IDEMPOTENCY_CONFLICT", "Request ID was already used with other draft data")
                 if row["write_state"] == "WRITTEN":
-                    return json.loads(row["response_json"])
+                    return response
                 if row["write_state"] != "PENDING_WRITE" or not _NOTE_ID.fullmatch(row["note_id"]):
                     raise MemKBError("KB_DEGRADED", "The draft request cannot be recovered")
             _validate_sources(payload)
-            return _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row)
+            return _write_or_recover(paths, state_fd, request_id, payload_hash, payload, row, response)
     except (sqlite3.Error, OSError, ValueError, subprocess.SubprocessError) as error:
         raise MemKBError("KB_DEGRADED", "Draft request state is unavailable") from error

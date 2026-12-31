@@ -38,6 +38,8 @@ def _add_business_commands(commands):
             )
             for name, schema in tool.parameters.items():
                 options = {"default": argparse.SUPPRESS, "help": schema["description"]}
+                if domain == "kb" and "enum" in schema:
+                    options["help"] += " Choices: " + ", ".join(schema["enum"]) + "."
                 if name in tool.required:
                     options["help"] += " Required."
                 kind = schema["type"]
@@ -90,6 +92,11 @@ def main(argv: Optional[Sequence[str]] = None, *, as_of_utc: Optional[datetime] 
     install = commands.add_parser("install", help="install the checkout, workspace assets and Skill")
     install.add_argument("--dry-run", action="store_true", help="preview files without writing")
     install.add_argument("--upgrade-templates", action="store_true", help="upgrade backed-up original assets")
+    install.add_argument(
+        "--adopt-existing-cases", metavar="ABSOLUTE_VAULT",
+        help="with --upgrade-templates, include the entire existing 60-cases directory and subdirectories",
+    )
+    install.add_argument("--sync-skill", action="store_true", help="back up and replace a different memory-kb Skill")
     commands.add_parser("mcp", help="serve the MCP stdio interface")
     backup = commands.add_parser("backup", help="save online snapshots of the two persistent databases")
     backup.add_argument("--out", required=True, metavar="DIR")
@@ -113,6 +120,8 @@ def main(argv: Optional[Sequence[str]] = None, *, as_of_utc: Optional[datetime] 
         if command == "init":
             config = ops.init_workspace(tools_root=arguments["tools_root"])
             print(f"Vault ready: {config.vault_path} ({config.vault_id})")
+            if config.template_version != ops.TEMPLATE_VERSION:
+                print("Cases remain disabled. Preview with install --dry-run --upgrade-templates.")
             print(ops_hosts.print_config())
         elif command == "print-config":
             print(ops_hosts.print_config())

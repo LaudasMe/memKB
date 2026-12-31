@@ -5,10 +5,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from . import kb_store, usage_stats
-from .runtime import MemKBError, RuntimePaths
+from .runtime import MemKBError, RuntimePaths, resolve_runtime_paths
 
 WINDOW_DAYS = {"30d": 30, "90d": 90}
-DOC_TYPES = tuple(kb_store.FORMAL_DIRECTORIES.values())
+DOC_TYPES = kb_store.DOC_TYPES
 _OBSERVATION_PERIOD = timedelta(days=usage_stats.OBSERVATION_DAYS)
 _GOVERNANCE_LABELS = {
     "active": "活跃知识",
@@ -114,6 +114,8 @@ def build_report(
     paths: RuntimePaths, *, as_of_utc: datetime, window: str = "30d", doc_type: Optional[str] = None,
 ) -> dict:
     """Read the Vault without synchronizing the index and query statistics once."""
+    if resolve_runtime_paths() != paths:
+        raise MemKBError("CONFIG_CONFLICT", "Workspace changed before statistics inspection")
     as_of_utc = as_of_utc.astimezone(timezone.utc)
     stats = usage_stats.check_health(paths, as_of_utc=as_of_utc, include_reads=True)
     status = stats.status
@@ -124,6 +126,8 @@ def build_report(
     except (MemKBError, OSError) as error:
         vault = None
         scan_problem = str(error)
+    if resolve_runtime_paths() != paths:
+        raise MemKBError("CONFIG_CONFLICT", "Workspace changed during statistics inspection")
     complete = vault is not None and not vault.missing_directories
     if not complete and (status == "not_started" or status in usage_stats.READABLE_STATUSES):
         status = "vault_incomplete"

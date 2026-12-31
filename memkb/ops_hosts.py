@@ -184,7 +184,7 @@ def agy_server(text: str):
     return servers.get("memkb")
 
 
-def _yaml_blocks(lines: list):
+def yaml_blocks(lines: list):
     """Return siblings and their children for a block in the supported YAML subset."""
     if not lines:
         return []
@@ -201,9 +201,9 @@ def _yaml_blocks(lines: list):
     return blocks
 
 
-def _yaml_mapping(lines: list) -> dict:
+def yaml_mapping(lines: list) -> dict:
     fields = {}
-    for header, children in _yaml_blocks(lines):
+    for header, children in yaml_blocks(lines):
         match = re.fullmatch(r"""([\w.-]+|'[^']+'|"[^"]+"):\s*(.*)""", header)
         if not match:
             raise ValueError("unsupported YAML mapping entry")
@@ -215,7 +215,7 @@ def _yaml_mapping(lines: list) -> dict:
     return fields
 
 
-def _yaml_value(raw: str, children: list):
+def yaml_value(raw: str, children: list):
     prefix = " " * (len(children[0]) - len(children[0].lstrip(" "))) if children else ""
     lines = [" " * 2 + line[len(prefix):] for line in children]
     parsed = parse_frontmatter("\n".join(("---", f"value: {raw}", *lines, "---")))
@@ -228,7 +228,7 @@ def _yaml_value(raw: str, children: list):
 def _yaml_map_field(field) -> dict:
     raw, children = field
     if not raw or raw.startswith("#"):
-        return _yaml_mapping(children)
+        return yaml_mapping(children)
     if raw.strip() == "{}":
         return {}
     # The verified Cordis format also permits a flat inline env mapping.
@@ -251,12 +251,12 @@ def _yaml_map_field(field) -> dict:
 
 def _yaml_server(fields: dict) -> dict:
     server = {
-        name: _yaml_value(*fields[name])
+        name: yaml_value(*fields[name])
         for name in ("command", "args", "transport", "enabled") if name in fields
     }
     environment = _yaml_map_field(fields.get("env", ("", [])))
     server["env"] = {
-        name: _yaml_value(*environment[name]) for name in ("MEMKB_ROOT", "MEMKB_VAULT")
+        name: yaml_value(*environment[name]) for name in ("MEMKB_ROOT", "MEMKB_VAULT")
         if name in environment
     }
     return server
@@ -270,24 +270,24 @@ def dsh_server(text: str):
     if not lines or (len(lines) == 1 and re.fullmatch(r"\[\s*\](?:\s*#.*)?", lines[0].strip())):
         return None
     if not lines[0].startswith("- "):
-        document = _yaml_mapping(lines)
+        document = yaml_mapping(lines)
         servers = _yaml_map_field(document.get("mcpServers", ("", [])))
         if "memkb" not in servers:
             return None
         return {**_yaml_server(_yaml_map_field(servers["memkb"])), "compatibility_only": True}
     found = []
-    for operation, entries in _yaml_blocks(lines):
+    for operation, entries in yaml_blocks(lines):
         if not re.fullmatch(r"-\s+insert:\s*(?:#.*)?", operation):
             continue
-        for item, children in _yaml_blocks(entries):
+        for item, children in yaml_blocks(entries):
             if not item.startswith("- "):
                 raise ValueError("expected a Cordis insert item")
             offset = len(entries[0]) - len(entries[0].lstrip(" ")) + 2
-            plugin = _yaml_mapping([" " * offset + item[2:], *children])
-            if _yaml_value(*plugin.get("name", ("", []))) != "@deepseek-ai/dsh-mcp-client":
+            plugin = yaml_mapping([" " * offset + item[2:], *children])
+            if yaml_value(*plugin.get("name", ("", []))) != "@deepseek-ai/dsh-mcp-client":
                 continue
             config = _yaml_map_field(plugin.get("config", ("", [])))
-            if _yaml_value(*config.get("serverName", ("", []))) == "memkb":
+            if yaml_value(*config.get("serverName", ("", []))) == "memkb":
                 found.append(_yaml_server(config))
     if len(found) > 1:
         raise ValueError("duplicate Cordis memKB server")

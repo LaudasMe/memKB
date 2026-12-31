@@ -7,7 +7,10 @@ from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 from typing import Dict, Iterable, Optional, Tuple, Union
 
+from .runtime import TEMPLATE_VERSION, WorkspaceConfig
+
 INBOX = "00-inbox"
+CASE_DIRECTORY = "60-cases"
 ASSETS_ROOT = "_assets"
 KIT_ASSETS_DIR = "_assets/kits"
 TEMPLATES_DIR = "_templates"
@@ -17,8 +20,14 @@ FORMAL_DIRECTORIES = {
     "30-playbooks": "playbook",
     "40-concepts": "concept",
     "50-kits": "kit",
+    CASE_DIRECTORY: "case",
 }
+DOC_TYPES = tuple(FORMAL_DIRECTORIES.values())
 KNOWLEDGE_DIRECTORIES = (INBOX, *FORMAL_DIRECTORIES)
+_LEGACY_DIRECTORIES = tuple(name for name in KNOWLEDGE_DIRECTORIES if name != CASE_DIRECTORY)
+DEFAULT_INVOCATION_MODE = "auto"
+EXPLICIT_INVOCATION_MODE = "explicit"
+INVOCATION_MODES = (DEFAULT_INVOCATION_MODE, EXPLICIT_INVOCATION_MODE, "reference")
 VISIBLE_STATUSES = ("verified", "unmarked_formal")
 _STATUS_LABELS = {
     "verified": "已验证",
@@ -61,6 +70,13 @@ _BARE_NUMERIC = re.compile(
 )
 Scalar = Union[str, bool, None]
 Value = Union[Scalar, Tuple[Scalar, ...]]
+
+
+def knowledge_directories(config: Optional[WorkspaceConfig]) -> Tuple[str, ...]:
+    """Only a current binding enables cases. Unbound asset plans use the full layout."""
+    if config is None or config.template_version == TEMPLATE_VERSION:
+        return KNOWLEDGE_DIRECTORIES
+    return _LEGACY_DIRECTORIES
 
 
 @dataclass(frozen=True)
@@ -319,6 +335,7 @@ class Note:
     template_version: str = ""
     tool_entrypoint: Optional[str] = None
     tool_entrypoint_error: Optional[str] = None
+    invocation_mode: Optional[str] = DEFAULT_INVOCATION_MODE
 
     @property
     def labels(self) -> Tuple[str, ...]:
@@ -362,7 +379,9 @@ def _summarize(body: str) -> str:
     return " ".join(paragraph)[:200]
 
 
-def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
+def classify_note(
+    rel_path: str, parsed: Frontmatter, *, mtime_ns: int, config: Optional[WorkspaceConfig] = None,
+) -> Note:
     path = PurePosixPath(rel_path)
     directory = path.parts[0] if len(path.parts) > 1 else ""
     fields = parsed.fields
@@ -376,12 +395,19 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
     template_version = ""
     tool_entrypoint = None
     tool_entrypoint_error = None
-    if directory not in KNOWLEDGE_DIRECTORIES:
+    directories = knowledge_directories(config)
+    invocation_mode = None
+    if directory not in directories:
         status = "ignored"
     elif parsed.parse_error:
         anomalies.append("YAML_PARSE_ERROR")
         status = "draft" if directory == INBOX else "invalid"
     else:
+        mode = fields.get("invocation_mode", DEFAULT_INVOCATION_MODE)
+        if mode in INVOCATION_MODES:
+            invocation_mode = mode
+        else:
+            anomalies.append("INVALID_INVOCATION_MODE")
         missing_fields = tuple(
             key for key in _REQUIRED if _missing(fields.get(key), list_field=key == "tags")
         )
@@ -401,7 +427,7 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
                 invalid_fields.append("status")
         if directory == INBOX:
             status = "draft"
-            if raw_type in FORMAL_DIRECTORIES.values():
+            if raw_type in (FORMAL_DIRECTORIES[name] for name in directories if name != INBOX):
                 doc_type = raw_type
             elif not _missing(raw_type) and "type" not in invalid_fields:
                 invalid_fields.append("type")
@@ -488,6 +514,7 @@ def classify_note(rel_path: str, parsed: Frontmatter, *, mtime_ns: int) -> Note:
         template_version=template_version,
         tool_entrypoint=tool_entrypoint,
         tool_entrypoint_error=tool_entrypoint_error,
+        invocation_mode=invocation_mode,
     )
 
 

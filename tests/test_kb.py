@@ -289,7 +289,7 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(scan["10-research/broken.md"].note.missing_fields, ())
         self.assertIn("invalid UTF-8", scan["40-concepts/unencoded.md"].note.parse_error)
 
-        self.assertEqual(set(default_map["types"]), {"research", "decision", "playbook", "concept", "kit"})
+        self.assertEqual(set(default_map["types"]), {"research", "decision", "playbook", "concept", "kit", "case"})
         self.assertNotIn("untyped_drafts", default_map)
         research = default_map["types"]["research"]
         self.assertEqual(research["verified_count"], 1)
@@ -303,7 +303,10 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(full_map["types"]["research"]["draft_count"], 1)
         claimed, = full_map["types"]["research"]["recent"]
         self.assertEqual((claimed["target"], claimed["status_label"]), ("claimed", "草稿-未审核"))
-        broken, = full_map["untyped_drafts"]["recent"]
+        self.assertEqual(full_map["untyped_drafts"], {"count": 1, "recent": []})
+        broken = kb_read(target="00-inbox/broken.md", target_kind="path", allow_draft=True)
+        self.assertEqual(broken["target"], "00-inbox/broken.md")
+        self.assertIsNone(broken["invocation_mode"])
         self.assertEqual(broken["labels"], ["草稿-未审核", "格式错误"])
         self.assertEqual(broken["anomalies"], ["YAML_PARSE_ERROR"])
         self.assertTrue(broken["parse_error"])
@@ -414,7 +417,11 @@ class VaultTests(unittest.TestCase):
                 self.assertEqual(note.rel_path, "00-inbox/claimed.md")
                 self.assertEqual(note.effective_status, "draft")
                 self.assertFalse(note.default_visible)
-        ignored = read_note(paths, "30-playbooks/template-link.md").note
+        with self.assertRaises(MemKBError) as context:
+            read_note(paths, "30-playbooks/template-link.md")
+        self.assertEqual(context.exception.code, "INVALID_ARGUMENT")
+        self.assertEqual(context.exception.details["effective_status"], "ignored")
+        ignored = classify_note(context.exception.details["rel_path"], parse_frontmatter(template.read_text()), mtime_ns=0)
         self.assertEqual(ignored.rel_path, "_templates/ignored.md")
         self.assertEqual(ignored.effective_status, "ignored")
         self.assertFalse(ignored.default_visible)
@@ -1198,12 +1205,22 @@ os.link = crash_after_publish
                 self.assertEqual(row["note_id"], receipt["note_id"])
                 self.assertEqual(moved.relative_to(vault).as_posix(), receipt["rel_path"])
 
-    def test_draft_recovery_of_moved_note_does_not_require_inbox(self):
+    def test_draft_recovery_of_moved_note_waits_for_missing_inbox(self):
         arguments = self.draft_args()
         row = self.crash_draft_after_publish(arguments)
         original = self.workspace.vault / row["initial_rel_path"]
         formal = original.rename(self.workspace.vault / "10-research/already-saved.md")
-        original.parent.rename(self.workspace.root / "temporarily-offline-inbox")
+        offline = original.parent.rename(self.workspace.root / "temporarily-offline-inbox")
+        rows = self.draft_rows()
+        before = snapshot_paths(self.workspace.vault)
+        self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **arguments)
+        self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **dict(arguments, request_id="new"))
+        self.assertEqual(rows, self.draft_rows())
+        self.assertEqual(before, snapshot_paths(self.workspace.vault))
+        offline.rename(original.parent)
+        # Simulate restoration of the original files without the transient staging link.
+        temporary, = original.parent.glob("*.tmp")
+        temporary.rename(self.workspace.root / temporary.name)
         before = snapshot_paths(self.workspace.vault)
 
         receipt = kb_write_draft(**arguments)
@@ -1213,6 +1230,8 @@ os.link = crash_after_publish
         self.assertEqual("10-research/already-saved.md", receipt["rel_path"])
         self.assertEqual(before, snapshot_paths(self.workspace.vault))
         self.assertTrue(formal.is_file())
+        original.parent.rename(offline)
+        self.assertEqual(receipt, kb_write_draft(**arguments))
         self.assert_kb_error("VAULT_UNAVAILABLE", kb_write_draft, **dict(arguments, request_id="new"))
 
     def test_draft_recovery_leaves_incomplete_matching_note_pending(self):

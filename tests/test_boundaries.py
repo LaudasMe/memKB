@@ -32,14 +32,14 @@ ALLOWED_DEPENDENCIES = {
     "__init__": set(),
     "__main__": {"cli"},
     "cli": {"contracts", "kb_store", "mcp_server", "ops", "ops_doctor", "ops_hosts", "ops_recovery", "runtime", "stats_report"},
-    "contracts": {"runtime", "pref_store", "kb_store", "kb_draft"},
+    "contracts": {"kb_parser", "runtime", "pref_store", "kb_store", "kb_draft"},
     "db": {"runtime"},
     "kb_draft": {"db", "kb_parser", "kb_resources", "kb_store", "runtime"},
-    "kb_parser": set(),
+    "kb_parser": {"runtime"},
     "kb_resources": {"kb_parser", "runtime"},
     "kb_store": {"db", "kb_parser", "kb_resources", "runtime", "usage_stats"},
     "mcp_server": {"contracts", "pref_store", "runtime"},
-    "ops": {"db", "kb_parser", "runtime"},
+    "ops": {"kb_draft", "db", "kb_parser", "runtime"},
     "ops_doctor": {
         "db", "kb_draft", "kb_parser", "kb_resources", "kb_store",
         "ops", "ops_hosts", "pref_store", "runtime", "usage_stats",
@@ -395,7 +395,7 @@ class ModuleBoundaryTests(unittest.TestCase):
                 self.assertEqual(expected_priv, priv)
 
 
-EXPECTED_DESCRIPTOR_SHA256 = "d264ad728e5d5620481207b03fb37620e88f6123e856e3abebe88885f9002ccf"
+EXPECTED_DESCRIPTOR_SHA256 = "b72bd20fa78fd078b87ad181d7f2af7cdf26a1aa86f561b1589abc257f067115"
 
 
 class ContractBaselineTests(unittest.TestCase):

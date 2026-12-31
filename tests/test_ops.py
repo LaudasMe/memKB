@@ -24,8 +24,8 @@ from memkb import cli as memkb_cli
 from memkb import kb_draft, ops, ops_hosts, runtime
 
 
-KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits")
-NOTE_TYPES = ("research", "decision", "playbook", "concept", "kit")
+KNOWLEDGE_DIRECTORIES = ("00-inbox", "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits", "60-cases")
+NOTE_TYPES = ("research", "decision", "playbook", "concept", "kit", "case")
 REQUIRED_PROPERTIES = ("id", "title", "type", "status", "tags", "updated_at", "summary")
 KIT_PROPERTIES = ("template_files", "file_format", "template_version")
 VAULT_ASSETS = ("INDEX.md", "治理看板.base", *(f"_templates/{kind}.md" for kind in NOTE_TYPES))
@@ -43,6 +43,12 @@ class VaultAssetTests(unittest.TestCase):
                 first_line, metadata, body = template.split("---\n", 2)
                 properties = dict(line.split(": ", 1) for line in metadata.splitlines())
                 expected_props = set(REQUIRED_PROPERTIES) | (set(KIT_PROPERTIES) if kind == "kit" else set())
+                if kind == "case":
+                    expected_props.add("sources")
+                    self.assertEqual("[]", properties["sources"])
+                    self.assertEqual(["背景与目标", "具体做法", "结果与证据", "经验与启示"],
+                                     re.findall(r"^## (.+)$", body, re.M))
+                self.assertNotIn("invocation_mode", properties)
                 self.assertEqual("", first_line)
                 self.assertEqual(expected_props, set(properties))
                 self.assertEqual('""', properties["id"])
@@ -50,9 +56,24 @@ class VaultAssetTests(unittest.TestCase):
                 self.assertEqual(kind, properties["type"])
                 self.assertIn("# {{title}}", body)
 
-    def test_base_declares_markdown_only_and_the_four_view_contracts(self):
+    def test_base_declares_markdown_only_and_the_five_view_contracts(self):
         base = (REPO / "assets/vault/治理看板.base").read_text(encoding="utf-8")
-        header, drafts, missing, archived, kits = base.split("  - type: table\n")
+        header, *blocks = base.split("  - type: table\n")
+        views = {re.search(r"^    name: (.+)$", block, re.M)[1]: block for block in blocks}
+        self.assertEqual(5, len(blocks))
+        self.assertEqual({"待审草稿", "缺元数据待整理", "已废弃归档", "复用模板", "案例库"}, set(views))
+        drafts, missing = views["待审草稿"], views["缺元数据待整理"]
+        archived, kits, cases = views["已废弃归档"], views["复用模板"], views["案例库"]
+        self.assertEqual(["60-cases"], re.findall(r'file.inFolder\("([^"]+)"\)', cases))
+        self.assertIn("name: 案例库", cases)
+        self.assertIn('note.status == "verified"', cases)
+        self.assertIn('if(note.status.isType("boolean"), "boolean", note.status).isEmpty()', cases)
+        self.assertNotIn("deprecated", cases)
+        self.assertNotIn("60-cases", kits)
+        self.assertNotIn("invocation_mode", base)
+        self.assertIn("sort:\n      - property: note.updated_at\n        direction: DESC", cases)
+        self.assertEqual(["file.name", "note.title", "note.status", "note.tags", "note.updated_at", "note.summary"],
+                         re.findall(r"^      - ([\w.]+)$", cases, re.M))
         self.assertIn("""filters: 'file.ext == "md"'""", header)
         self.assertIn("name: 待审草稿", drafts)
         self.assertIn("name: 缺元数据待整理", missing)
@@ -374,7 +395,7 @@ class WorkspaceTests(unittest.TestCase):
             set(config),
         )
         self.assertEqual(1, config["schema_version"])
-        self.assertEqual("1.1.0", config["template_version"])
+        self.assertEqual("1.4.0", config["template_version"])
         self.assertEqual(str(fixture.vault), config["vault_path"])
         self.assertTrue(config["vault_id"].startswith("vault-"))
         self.assertEqual(4, UUID(config["vault_id"][6:]).version)
@@ -615,9 +636,21 @@ class WorkspaceTests(unittest.TestCase):
                 ops.init_workspace()
         self.assertEqual("INIT_FAILED", raised.exception.code)
         self.assertEqual([], list(fixture.state.iterdir()))
+        displays = {fixture.vault / "INDEX.md", fixture.vault / "治理看板.base"}
+        for asset in displays:
+            self.assertFalse(asset.exists())
         before = snapshot_paths(fixture.vault)
         self.assert_cli_success(fixture.init())
-        self.assertEqual(before, snapshot_paths(fixture.vault))
+        after = snapshot_paths(fixture.vault)
+        self.assertEqual(displays, after.keys() - before.keys())
+        for asset in displays:
+            self.assertEqual((REPO / "assets/vault" / asset.name).read_bytes(), asset.read_bytes())
+            after.pop(asset)
+        # Publishing the two displays updates the Vault directory mtime only.
+        mode, _, inode, contents = before.pop(fixture.vault)
+        post_mode, _, post_inode, post_contents = after.pop(fixture.vault)
+        self.assertEqual((mode, inode, contents), (post_mode, post_inode, post_contents))
+        self.assertEqual(before, after)
         self.assertEqual(str(fixture.vault), self.read_config()["vault_path"])
 
     def test_competing_init_does_not_create_the_losing_vault(self):
@@ -876,6 +909,8 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(0, self.install().returncode)
         before_hosts = snapshot_paths(*ws.hosts.values())
         baseline = json.loads((ws.state / "config.json").read_text())
+        baseline["template_version"] = "1.1.0"
+        (ws.state / "config.json").write_text(json.dumps(baseline))
         release = ws.root / "updated assets"
         shutil.copytree(REPO / "assets/vault", release)
         index = ws.vault / "INDEX.md"
@@ -890,7 +925,7 @@ class InstallationTests(unittest.TestCase):
         body.write_text("# User content\n", encoding="utf-8")
         original_body = snapshot_paths(body)
 
-        with patch("memkb.ops._VAULT_ASSETS_ROOT", release), patch("memkb.ops.TEMPLATE_VERSION", "1.2.0"):
+        with patch("memkb.ops.VAULT_ASSETS_ROOT", release):
             before = snapshot_paths(ws.root)
             preview = ops.install_workspace(dry_run=True, upgrade_templates=True).steps
             self.assertEqual(before, snapshot_paths(ws.root))
@@ -901,13 +936,13 @@ class InstallationTests(unittest.TestCase):
             backups = list((ws.state / "backups/template-assets").iterdir())
             self.assertEqual(1, len(backups))
             self.assertEqual(old_bytes, backups[0].read_bytes())
-            references = list(custom_file.parent.glob("research.memkb-1.2.0-*.md"))
+            references = list(custom_file.parent.glob("research.memkb-1.4.0-*.md"))
             self.assertEqual(1, len(references))
             self.assertEqual((release / "_templates/research.md").read_bytes(), references[0].read_bytes())
             config = json.loads((ws.state / "config.json").read_text())
             self.assertEqual(baseline["vault_id"], config["vault_id"])
             self.assertEqual(baseline["vault_path"], config["vault_path"])
-            self.assertEqual("1.2.0", config["template_version"])
+            self.assertEqual("1.4.0", config["template_version"])
             before_repeat = snapshot_paths(ws.root)
             ops.install_workspace(upgrade_templates=True)
             self.assertEqual(before_repeat, snapshot_paths(ws.root))
@@ -1090,7 +1125,7 @@ class InstallationTests(unittest.TestCase):
                 index.write_bytes(new_edit)
             return real_rename(source, destination, **kwargs)
 
-        with patch("memkb.ops._VAULT_ASSETS_ROOT", release):
+        with patch("memkb.ops.VAULT_ASSETS_ROOT", release):
             with patch("memkb.ops.os.rename", side_effect=edit_before_capture):
                 with self.assertRaises(runtime.MemKBError) as raised:
                     ops.install_workspace(upgrade_templates=True)
@@ -1106,22 +1141,24 @@ class InstallationTests(unittest.TestCase):
         ws = self.fixture
         self.assertEqual(0, self.install().returncode)
         config = ws.state / "config.json"
+        binding = json.loads(config.read_bytes())
+        binding["template_version"] = "1.1.0"
+        config.write_text(json.dumps(binding))
         original = config.read_bytes()
 
         def interrupt_replace(*args, **kwargs):
             self.assertEqual(original, config.read_bytes())
             raise OSError("interrupted publication")
 
-        with patch("memkb.ops.TEMPLATE_VERSION", "1.2.0"):
-            with patch("memkb.runtime.os.replace", side_effect=interrupt_replace):
-                with self.assertRaises(runtime.MemKBError):
-                    ops.install_workspace(upgrade_templates=True)
-            self.assertEqual(original, config.read_bytes())
-            ops.install_workspace(upgrade_templates=True)
+        with patch("memkb.runtime.os.replace", side_effect=interrupt_replace):
+            with self.assertRaises(runtime.MemKBError):
+                ops.install_workspace(upgrade_templates=True)
+        self.assertEqual(original, config.read_bytes())
+        ops.install_workspace(upgrade_templates=True)
 
         binding = json.loads(config.read_bytes())
         self.assertEqual(json.loads(original)["vault_id"], binding["vault_id"])
-        self.assertEqual("1.2.0", binding["template_version"])
+        self.assertEqual("1.4.0", binding["template_version"])
 
     def test_upgrade_preserves_both_files_when_a_target_reappears(self):
         ws = self.fixture
@@ -1140,7 +1177,7 @@ class InstallationTests(unittest.TestCase):
                 index.write_bytes(new_edit)
             return actual_create(root, name, contents)
 
-        with patch("memkb.ops._VAULT_ASSETS_ROOT", release):
+        with patch("memkb.ops.VAULT_ASSETS_ROOT", release):
             with patch("memkb.ops.atomic_create_text", side_effect=create_new_target):
                 with self.assertRaises(runtime.MemKBError) as raised:
                     ops.install_workspace(upgrade_templates=True)

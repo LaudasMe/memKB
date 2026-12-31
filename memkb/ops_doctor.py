@@ -1,5 +1,6 @@
 """Read-only workspace, Vault, template, asset, tool and host diagnostics."""
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -10,20 +11,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
-from . import db, kb_draft, kb_resources, kb_store, pref_store, usage_stats
+from . import __version__, db, kb_draft, kb_resources, kb_store, pref_store, usage_stats
 from .kb_parser import (
+    CASE_DIRECTORY,
     FORMAL_DIRECTORIES,
     INBOX,
     KIT_ASSETS_DIR,
-    KNOWLEDGE_DIRECTORIES,
     Note,
     TEMPLATES_DIR,
     VISIBLE_STATUSES,
+    knowledge_directories,
     parse_frontmatter,
 )
 from .ops import (
     SKILL_SOURCE,
     VAULT_ASSETS,
+    VAULT_ASSETS_ROOT,
     check_trigram,
     correct_link,
     has_valid_git_repository,
@@ -41,6 +44,9 @@ from .ops_hosts import (
     codex_server,
     connection_settings,
     dsh_server,
+    yaml_blocks,
+    yaml_mapping,
+    yaml_value,
 )
 from .runtime import MemKBError, RuntimePaths, resolve_child_path, resolve_runtime_paths
 
@@ -56,95 +62,158 @@ def _check_preferences(paths: RuntimePaths, state_lock) -> dict:
     }
 
 
-def _extract_view_filters(view_text: str) -> str:
-    match = re.search(r"(?m)^    filters:\s*\n(.*?)(?=^    (?:order|sort|groupBy|limit|columnSize|summaries|name):|\Z)", view_text, re.S)
-    return match[1] if match else ""
-
-
-def _check_base_views(text: str) -> Optional[str]:
-    blocks = re.split(r"(?m)^\s+- type: table\s*$", text)[1:]
+def _base_fields(text: str):
+    """Read the block-style Bases YAML, keeping each view's filters separate."""
+    lines = [
+        re.sub(r"^(\s*(?:-\s+)?[\w.-]+)\s+:", r"\1:", line) for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and line.strip() not in ("---", "...")
+    ]
+    document = yaml_mapping(lines)
+    raw, entries = document.get("views", ("", []))
+    if raw and not raw.startswith("#") and raw != "[]":
+        raise ValueError("views")
     views = {}
-    for block in blocks:
-        match = re.search(r"(?m)^\s+name:\s*(.+?)\s*$", block)
-        if match:
-            views[match[1].strip("'\"")] = _extract_view_filters(block)
-    expected_names = ("待审草稿", "缺元数据待整理", "已废弃归档", "复用模板")
-    if len(blocks) != 4 or set(views) != set(expected_names):
-        return "expected four views: 待审草稿, 缺元数据待整理, 已废弃归档, 复用模板"
-    formal_dirs = tuple(FORMAL_DIRECTORIES.keys())
+    for item, children in yaml_blocks(entries):
+        match = re.fullmatch(r"-(?:\s+(.*))?", item)
+        if not match:
+            raise ValueError("view")
+        if match[1]:
+            offset = len(entries[0]) - len(entries[0].lstrip()) + match.start(1)
+            children = [" " * offset + match[1], *children]
+        fields = yaml_mapping(children)
+        name = yaml_value(*fields.get("name", ("", [])))
+        if isinstance(name, str):
+            views.setdefault(name, []).append(fields.get("filters"))
+    return document.get("filters"), views
 
-    def has_all_formal(filters_text: str) -> bool:
-        return all(
-            re.search(rf"""file\.inFolder\(\s*["']{re.escape(directory)}["']\s*\)""", filters_text)
-            for directory in formal_dirs
-        )
 
-    if (
-        not has_all_formal(views["待审草稿"])
-        or not re.search(r"""file\.inFolder\(\s*["']00-inbox["']\s*\)""", views["待审草稿"])
-        or not re.search(r"""note\.status\s*==\s*["']draft["']""", views["待审草稿"])
-    ):
-        return "legacy 待审草稿 filters"
-    missing_filters = views["缺元数据待整理"]
-    formal_group = re.split(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters, maxsplit=1)[0]
-    after_status = missing_filters[len(formal_group):] if formal_group != missing_filters else ""
-    kit_missing_group = re.search(
-        r"""(?s)-\s*and:\s*.*?file\.inFolder\(\s*["']50-kits["']\s*\).*?if\(\s*note\.template_files\.isType\("boolean"\)\s*,\s*"boolean"\s*,\s*note\.template_files\s*\)\.isEmpty\(\)""",
-        after_status,
-    )
-    if (
-        not has_all_formal(formal_group)
-        or "00-inbox" in missing_filters
-        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", missing_filters)
-        or kit_missing_group is None
-    ):
-        return "legacy 缺元数据待整理 filters"
-    if (
-        not has_all_formal(views["已废弃归档"])
-        or "00-inbox" in views["已废弃归档"]
-        or not re.search(r"""note\.status\s*==\s*["']deprecated["']""", views["已废弃归档"])
-    ):
-        return "legacy 已废弃归档 filters"
-    if (
-        not re.search(r"""file\.inFolder\(\s*["']50-kits["']\s*\)""", views["复用模板"])
-        or "00-inbox" in views["复用模板"]
-        or not re.search(r"""note\.status\s*!=\s*["']deprecated["']""", views["复用模板"])
-    ):
-        return "legacy 复用模板 filters"
-    return None
+def _base_expression(raw: str) -> str:
+    """Normalize syntax only, preserving whitespace in folder names and status values."""
+    value = yaml_value(raw, [])
+    if not isinstance(value, str):
+        raise ValueError("expression")
+    # The bundled expressions contain only identifiers, punctuation and simple strings.
+    tokens = re.findall(r"""'[^']*'|"[^"]*"|==|!=|[\w.]+|\S""", value)
+    return " ".join('"' + word[1:-1] + '"' if word.startswith("'") else word for word in tokens)
+
+
+def _base_filter(raw: str, children: list) -> str:
+    """Preserve nested AND/OR grouping. Order within a group is immaterial."""
+    if not children:
+        return _base_expression(raw)
+    if raw and not raw.startswith("#"):
+        raise ValueError("unsupported filter")
+    group = yaml_mapping(children)
+    if len(group) != 1:
+        raise ValueError("filter group")
+    op, (value, items) = next(iter(group.items()))
+    if op not in ("and", "or") or (value and not value.startswith("#")) or not items:
+        raise ValueError("filter operator")
+    terms = []
+    for item, nested in yaml_blocks(items):
+        if not item.startswith("- "):
+            raise ValueError("filter item")
+        token = item[2:].strip()
+        if nested:
+            terms.append(_base_filter("", [token, *nested]))
+        else:
+            terms.append(_base_expression(token))
+    if len(terms) == 1:
+        return terms[0]
+    return f"{op}({', '.join(sorted(terms))})"
+
+
+def _check_base_views(text: str) -> Optional[dict]:
+    """Compare only required filters against the distributed board, never the whole file."""
+    try:
+        reference = (VAULT_ASSETS_ROOT / "治理看板.base").read_text(encoding="utf-8")
+        expected_global, expected_views = _base_fields(reference)
+        actual_global, actual_views = _base_fields(text)
+    except (OSError, ValueError):
+        return {"manual_review": "请人工核对看板的 YAML 结构和视图条件"}
+    if not expected_global or not expected_views or any(len(v) != 1 or not v[0] for v in expected_views.values()):
+        return {"manual_review": "随包看板的视图或筛选条件不完整，请核对安装文件。"}
+    issues = []
+    manual = []
+
+    def check(name, actual, expected):
+        if not actual:
+            issues.append(f"{name} 缺少 filters")
+            return
+        try:
+            target = _base_filter(*expected)
+            found = _base_filter(*actual)
+        except (ValueError, RecursionError):
+            manual.append(f"{name} filters 无法识别，请人工核对")
+            return
+        if found != target:
+            manual.append(f"{name} filters 与默认条件不同，请人工核对。默认条件为 {target}")
+
+    check("全局 Markdown", actual_global, expected_global)
+    for name, (expected,) in expected_views.items():
+        matches = actual_views.get(name, [])
+        if not matches:
+            issues.append(f"缺少视图 {name}")
+        elif len(matches) > 1:
+            issues.append(f"视图重名 {name}")
+        else:
+            check(name, matches[0], expected)
+    result = {}
+    if issues:
+        result["old_skeleton"] = "。".join(issues)
+    if manual:
+        result["manual_review"] = "。".join(manual)
+    return result or None
 
 
 def _check_vault(paths: RuntimePaths) -> dict:
     diagnostics = kb_store.diagnose_vault(paths)
     missing = []
     old = {}
+    manual = {}
+    advice = []
     for name in VAULT_ASSETS:
         try:
             if not vault_file_exists(paths.vault_root, name):
                 missing.append(name)
                 continue
-            text = resolve_child_path(paths.vault_root, name).read_text(encoding="utf-8")
+            asset = resolve_child_path(paths.vault_root, name)
+            if asset != paths.vault_root / name:
+                raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a direct Vault resource: {name}")
+            text = asset.read_text(encoding="utf-8")
         except (MemKBError, OSError, UnicodeError) as error:
             old[name] = str(error)
             continue
         if name == "INDEX.md":
             if re.search(r"\bkb\s+promote\b", text):
                 old[name] = "legacy kb promote instructions"
+            elif CASE_DIRECTORY not in text or "invocation_mode" not in text:
+                manual[name] = "请核对案例目录及 invocation_mode 调用模式说明。"
         elif name.endswith(".base"):
-            problem = _check_base_views(text)
-            if problem is not None:
-                old[name] = problem
+            problems = _check_base_views(text) or {}
+            if "old_skeleton" in problems:
+                old[name] = problems["old_skeleton"]
+            if "manual_review" in problems:
+                manual[name] = problems["manual_review"]
         else:
             template = parse_frontmatter(text)
             if template.parse_error or template.fields.get("id") != "":
                 old[name] = "expected a blank template ID and valid frontmatter"
     git = run_checked(lambda: {"status": "ready" if has_valid_git_repository(paths.vault_root) else "missing"})
-    status = "attention" if missing or old or diagnostics["missing_directories"] or git["status"] != "ready" else "ready"
+    if diagnostics["missing_directories"]:
+        advice.append("请先恢复缺失目录中的原有资料，再核对待恢复草稿。")
+    if missing or old or manual or CASE_DIRECTORY not in knowledge_directories(paths.config):
+        advice.append("请预览 memkb install --dry-run --upgrade-templates，核对待升级或需手工合并的资源。")
+    if diagnostics["anomaly_counts"].get("INVALID_INVOCATION_MODE"):
+        advice.append("请在 Obsidian 修正 invocation_mode 或删除整个属性。仅清空值仍会报错。")
+    status = "attention" if advice or git["status"] != "ready" else "ready"
     return {
         **diagnostics,
         "status": status,
         "missing_assets": missing,
         "old_skeleton": old,
+        "manual_review": manual,
+        "advice": advice,
         "git": git,
         "history": "Commit Vault history yourself or explicitly run memkb vault-snapshot.",
     }
@@ -176,6 +245,7 @@ def _check_vault_templates(paths: RuntimePaths) -> dict:
     return {
         "status": "attention" if has_error else "ready",
         "templates": items,
+        "advice": "请核对报错模板及其参考副本，修复后再写入对应类型。" if has_error else None,
     }
 
 
@@ -259,7 +329,9 @@ def _walk_note_directories(paths: RuntimePaths, top_dir: str, unreadable_notes: 
 
 def _iter_diagnostic_notes(paths: RuntimePaths, unreadable_notes: list) -> Iterator[Note]:
     vault_root = paths.vault_root
-    for top_dir in KNOWLEDGE_DIRECTORIES:
+    if paths.config is None:
+        return
+    for top_dir in knowledge_directories(paths.config):
         top_path = vault_root / top_dir
         try:
             top_mode = top_path.lstat().st_mode
@@ -705,18 +777,36 @@ def _check_entry(entry: Path) -> dict:
         status = "broken"
     else:
         status = "invalid" if entry.exists() or entry.is_symlink() else "missing"
-    return {"path": str(entry), "status": status}
+    return {"path": str(entry), "status": status, "running_version": __version__}
+
+
+# SHA-256 of published assets/skill/memory-kb/SKILL.md, including the trailing newline.
+_LEGACY_SKILLS = {
+    "ac63fbfc78f5994ea0ba3e207f7faa793a791ef2d072875c85aa336bc1994013",  # v1.0.0-rc.1
+    "616750e2f78ddf55c0cb7188d165c90083290206ab780ff93efe4c59a61e174f",  # v1.1–1.2
+    "840db8f37436563ece66b3647f8999c0f846ac4b1a3c61805cc0040e8bc09b0d",  # v1.3.0–1.3.1
+}
 
 
 def _check_skill(skill: Path) -> dict:
     contents = regular_contents(skill)
     if contents is None:
-        status = "missing"
+        status, match = "missing", "missing"
+        message = "请安装随包提供的 memory-kb Skill。"
     elif contents == SKILL_SOURCE.read_bytes():
-        status = "ready"
+        status, match = "ready", "current"
+        message = "磁盘文件与随包原件一致。"
+    elif hashlib.sha256(contents).hexdigest() in _LEGACY_SKILLS:
+        status, match = "modified", "known_legacy"
+        message = "请同步新版 Skill。旧版可能忽略调用模式或无法主动找到显式条目。"
     else:
-        status = "modified"
-    return {"path": str(skill), "status": status}
+        status, match = "modified", "custom_or_unknown"
+        message = "请保留自定义文件，对照新版手工合并案例检索、逐篇调用模式和草稿重试规则。"
+    return {
+        "path": str(skill), "status": status, "match": match,
+        "source": str(SKILL_SOURCE), "message": message,
+        "host_check": "磁盘检查无法确认会话已加载。重启相关 MCP 进程，在各宿主新会话中核实程序版本和 Skill 来源。",
+    }
 
 
 def _check_usage_stats(paths):
@@ -770,10 +860,18 @@ def doctor(*, dsh_config=None) -> dict:
                 "template_version": paths.config.template_version,
             } if paths.config else None,
         }
-        report["vault"] = run_checked(_check_vault, paths)
-        report["vault_templates"] = run_checked(_check_vault_templates, paths)
-        report["kit_assets"], report["playbook_tools"] = _check_note_resources(paths)
+        if paths.config is None:
+            for group in ("vault", "vault_templates", "kit_assets", "playbook_tools"):
+                report[group] = {"status": "missing", "message": "请先初始化工作区。"}
+        else:
+            report["vault"] = run_checked(_check_vault, paths)
+            report["vault_templates"] = run_checked(_check_vault_templates, paths)
+            report["kit_assets"], report["playbook_tools"] = _check_note_resources(paths)
         report["databases"] = run_checked(_check_workspace_databases, paths)
+        if run_checked(resolve_runtime_paths) != paths:
+            expected, defaults = None, {}
+            for group in ("workspace", "vault", "vault_templates", "kit_assets", "playbook_tools", "databases"):
+                report[group] = {"status": "error", "code": "CONFIG_CONFLICT", "message": "工作区已变化，请重新诊断。"}
     else:
         report["workspace"] = paths
         report["playbook_tools"] = {

@@ -10,9 +10,14 @@ import unittest
 from contextlib import closing
 
 from helpers import REPO, isolated_workspace, snapshot_paths
+from test_v11 import COMPLIANT_BODIES
 
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MODERN = "2026-07-28"
+CASE_BODY = (
+    "## 背景与目标\n缩短售后试点的分派时间。\n\n## 具体做法\n预分派后人工复查。\n\n"
+    "## 结果与证据\n反馈更快，无耗时基线。\n\n## 经验与启示\n先采集基线。\n"
+)
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 CLIENT_KEY = "io.modelcontextprotocol/clientCapabilities"
 SERVER_KEY = "io.modelcontextprotocol/serverInfo"
@@ -136,6 +141,152 @@ class MCPAcceptance(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stderr, "")
         return json.loads(completed.stdout)
+
+    def kb_json(self, command, arguments, *, error=None):
+        completed = subprocess.run(
+            [self.entry, "kb", command, "--arguments-json", "-"],
+            input=json.dumps(arguments), capture_output=True, text=True, timeout=15,
+            cwd=self.workspace.working_directory, env=self.workspace.env,
+        )
+        if error:
+            self.assertEqual(completed.returncode, 1, completed)
+            self.assertTrue(completed.stderr.startswith(error + ":"), completed.stderr)
+            return json.loads(completed.stderr.splitlines()[-1])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def kb_mcp(self, command, arguments, *, error=None):
+        response, = self.exchange(call("one", "kb_" + command.replace("-", "_"), arguments))
+        return self.payload(response, error)
+
+    def test_at_case_01_help_mcp_and_empty_map(self):
+        self.init_workspace()
+        listed, = self.exchange(request("list", "tools/list", version=MODERN))
+        tools = {row["name"]: row["inputSchema"]["properties"] for row in listed["result"]["tools"]}
+        self.assertEqual(TOOLS, set(tools))
+        types = ["research", "decision", "playbook", "concept", "kit", "case"]
+        for tool in ("kb_write_draft", "kb_search"):
+            self.assertEqual(types, tools[tool]["doc_type"]["enum"])
+        modes = ["auto", "explicit", "reference"]
+        self.assertEqual(modes, tools["kb_write_draft"]["invocation_mode"]["enum"])
+        self.assertNotIn("default", tools["kb_write_draft"]["invocation_mode"])
+        for tool in ("kb_map", "kb_search"):
+            self.assertIs(False, tools[tool]["include_explicit"]["default"])
+        self.assertNotIn("include_explicit", tools["kb_read"])
+        self.assertEqual({"include_drafts", "include_explicit", "max_recent_per_type"}, set(tools["kb_map"]))
+        for command, terms in (
+            ("write-draft", [*types, *modes, "--invocation-mode", "retry_with_new_request_id"]),
+            ("search", [*types, "--include-explicit", "--no-include-explicit"]),
+            ("map", ["--include-explicit", "--no-include-explicit"]),
+        ):
+            result = self.workspace.run([self.entry, "kb", command, "--help"])
+            self.assertEqual(0, result.returncode, result.stderr)
+            for term in terms:
+                self.assertIn(term, result.stdout)
+        empty = self.kb_mcp("map", {})
+        self.assertEqual(self.cli("kb", "map"), empty)
+        self.assertEqual(set(types), set(empty["types"]))
+        self.assertEqual({"verified_count": 0, "unmarked_formal_count": 0, "recent": []}, empty["types"]["case"])
+        for kind in types:
+            template = (self.workspace.vault / "_templates" / (kind + ".md")).read_text(encoding="utf-8")
+            self.assertNotIn("invocation_mode:", template)
+        self.assertEqual(["## 背景与目标", "## 具体做法", "## 结果与证据", "## 经验与启示"],
+                         [line for line in template.splitlines() if line.startswith("## ")])
+
+    def test_at_mode_01_six_types_three_modes_two_writers_and_defaults(self):
+        self.init_workspace()
+        (self.workspace.vault / "_assets/kits/fixture.md").write_text("Fixture", encoding="utf-8")
+        identifiers = set()
+        for kind, body in {**COMPLIANT_BODIES, "case": CASE_BODY}.items():
+            for mode in ("auto", "reference", "explicit", None):
+                for writer in (("cli", "mcp") if mode else ("json",)):
+                    with self.subTest(kind=kind, mode=mode, writer=writer):
+                        key = f"mode-{kind}-{mode}-{writer}"
+                        args = dict(DRAFT, request_id=key, doc_type=kind, title=key, body_md=body)
+                        if mode:
+                            args["invocation_mode"] = mode
+                        if kind == "kit":
+                            args["template_files"] = ["_assets/kits/fixture.md"]
+                        if writer == "cli":
+                            receipt = self.cli("kb", "write-draft", **args)
+                        elif writer == "json":
+                            receipt = self.kb_json("write-draft", args)
+                        else:
+                            receipt = self.kb_mcp("write-draft", args)
+                        self.assertTrue(receipt["saved"] and receipt["indexed"])
+                        identifiers.add(receipt["note_id"])
+                        raw = (self.workspace.vault / receipt["rel_path"]).read_text(encoding="utf-8")
+                        header = raw.split("\n---\n", 1)[0]
+                        if mode:
+                            self.assertRegex(header, rf'(?m)^invocation_mode: "?{mode}"?$')
+                        else:
+                            self.assertNotIn("invocation_mode:", header)
+                        read = {"target": receipt["note_id"], "allow_draft": True}
+                        actual = self.kb_json("read", read) if writer == "mcp" else self.kb_mcp("read", read)
+                        self.assertEqual((kind, "draft", mode or "auto", key, body), (
+                            actual["doc_type"], actual["effective_status"], actual["invocation_mode"],
+                            actual["title"], actual["body_md"],
+                        ))
+                        if kind == "kit":
+                            self.assertTrue(actual["resolved_assets"][0]["exists"])
+                        if kind == "case":
+                            query = dict(query=key, include_drafts=True, include_explicit=True)
+                            results = (self.kb_json if writer == "mcp" else self.kb_mcp)("search", query)
+                            self.assertEqual([receipt["note_id"]], [r["target"] for r in results["results"]])
+        self.assertEqual(42, len(identifiers))
+        self.assertEqual(42, len(list((self.workspace.vault / "00-inbox").glob("*.md"))))
+
+    def test_at_mode_02_long_short_terms_cli_json_and_mcp(self):
+        self.init_workspace()
+        modes = {"E": "explicit", "R": "reference", "A": "auto", "U": "auto"}
+        for day, key in enumerate("UARE", 1):
+            mode = "" if key == "U" else f"invocation_mode: {modes[key]}\n"
+            (self.workspace.vault / f"60-cases/{key}.md").write_text(
+                f"---\nid: {key}\ntitle: 售后试点 {key}\ntags: [售后, 试点]\ntype: case\nstatus: verified\n"
+                f"updated_at: 2026-12-0{day}\n{mode}---\n{CASE_BODY}", encoding="utf-8",
+            )
+        for value in (None, False, True):
+            expected = list("ERAU" if value else "RAU")
+            for query in ("售后", "售后试点", None):
+                args = {} if value is None else {"include_explicit": value}
+                command = "search" if query else "map"
+                if query:
+                    args["query"] = query
+                actual = self.cli("kb", command, **args)
+                self.assertEqual(actual, self.kb_json(command, args))
+                self.assertEqual(actual, self.kb_mcp(command, args))
+                if query:
+                    items = actual["results"]
+                else:
+                    self.assertEqual(4, actual["types"]["case"]["verified_count"])
+                    items = actual["types"]["case"]["recent"]
+                self.assertEqual(expected, [row["target"] for row in items])
+                self.assertEqual([modes[k] for k in expected], [row["invocation_mode"] for row in items])
+                self.assertTrue(all(row["effective_status"] == "verified" and not row["anomalies"] for row in items))
+        self.assertEqual("not_started", json.loads(self.workspace.run(["memkb", "stats", "--json"]).stdout)["status"])
+        for command, args in (
+            ("search", {"query": "售后", "include_explicit": "false"}),
+            ("search", {"query": "售后", "limit": 51}),
+            ("map", {"max_recent_per_type": 21}), ("map", {"include_explicit": "true"}),
+            ("map", {"doc_type": "case"}), ("map", {"include_deprecated": True}),
+            ("read", {"target": "E", "include_explicit": True}),
+        ):
+            details = self.kb_json(command, args, error="INVALID_ARGUMENT")
+            self.assertEqual(details, self.kb_mcp(command, args, error="INVALID_ARGUMENT")["details"])
+
+    def test_at_mode_04_invalid_draft_modes_do_not_claim_ids(self):
+        self.init_workspace()
+        self.kb_mcp("map", {})  # Start the MCP preference store before comparing draft state.
+        for index, invalid in enumerate(("", None, "unknown", "Auto", " auto ", True, 0, ["auto"])):
+            args = dict(DRAFT, request_id=f"invalid-{index}", invocation_mode=invalid)
+            draft = self.workspace.state / "draft_state.sqlite"
+            before = snapshot_paths(draft, self.workspace.vault)
+            details = self.kb_json("write-draft", args, error="INVALID_ARGUMENT")
+            self.assertEqual({"parameter": "invocation_mode"}, details)
+            self.assertEqual(details, self.kb_mcp("write-draft", args, error="INVALID_ARGUMENT")["details"])
+            self.assertEqual(before, snapshot_paths(draft, self.workspace.vault))
+            args["invocation_mode"] = "reference"
+            self.assertTrue(self.kb_mcp("write-draft", args)["saved"])
 
     def test_four_legacy_handshakes(self):
         for version in LEGACY:

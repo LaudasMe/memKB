@@ -19,12 +19,13 @@ from typing import Optional, Tuple
 
 from . import db, kb_resources, usage_stats
 from .kb_parser import (
-    FORMAL_DIRECTORIES,
-    KNOWLEDGE_DIRECTORIES,
+    DOC_TYPES,
+    EXPLICIT_INVOCATION_MODE,
     Frontmatter,
     Note,
     classify_note,
     inspect_relationships,
+    knowledge_directories,
     markdown_sections,
     parse_frontmatter,
     resolve_kit_format,
@@ -119,8 +120,27 @@ def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = N
     relative = Path(rel_path)
     if relative.is_absolute() or ".." in relative.parts:
         raise MemKBError("PATH_BOUNDARY_VIOLATION", f"Expected a Vault-relative path: {rel_path}")
-    physical = resolve_vault_path(paths, relative)
-    relative = _relative_to_vault(paths, physical)
+    if paths.config is None:
+        raise MemKBError("CONFIG_CONFLICT", "Initialize the workspace before reading notes")
+    directories = knowledge_directories(paths.config)
+    if vault_fd is None:
+        # Direct reads can use internal aliases. Both names must be in enabled directories.
+        physical = resolve_vault_path(paths, relative)
+        resolved = _relative_to_vault(paths, physical)
+        names = (relative, resolved)
+    else:
+        # The scanner already resolved the directory and excluded links. Open every
+        # component relative to its pinned Vault descriptor with O_NOFOLLOW below.
+        physical = paths.vault_root / relative
+        resolved = relative
+        names = (relative,)
+    for path in names:
+        if len(path.parts) < 2 or path.parts[0] not in directories or path.suffix.lower() != ".md":
+            raise MemKBError(
+                "INVALID_ARGUMENT", f"Expected a Markdown note in an enabled knowledge directory: {rel_path}",
+                effective_status="ignored", rel_path=resolved.as_posix(),
+            )
+    relative = resolved
     with ExitStack() as stack:
         if vault_fd is None:
             try:
@@ -159,7 +179,7 @@ def read_note(paths: RuntimePaths, rel_path: str, *, vault_fd: Optional[int] = N
     except UnicodeDecodeError as error:
         parsed = Frontmatter({}, "", f"invalid UTF-8 at byte {error.start}")
         is_utf8 = False
-    note = classify_note(relative.as_posix(), parsed, mtime_ns=info.st_mtime_ns)
+    note = classify_note(relative.as_posix(), parsed, mtime_ns=info.st_mtime_ns, config=paths.config)
     return ScannedNote(
         note, info.st_ino, info.st_mtime_ns, info.st_size, sha256(data).hexdigest(), is_utf8,
         _unverified_draft_ids(data) if parsed.parse_error else (), ctime_ns=info.st_ctime_ns, device=info.st_dev,
@@ -231,6 +251,8 @@ def _scan_directory(paths, vault_fd, directory, notes, directory_stamps, *, stab
 def scan_vault(paths: Optional[RuntimePaths] = None, *, stable: bool = False) -> VaultSnapshot:
     """Return a checked, read-only snapshot for indexing and health checks."""
     paths = paths if paths is not None else resolve_runtime_paths()
+    if paths.config is None:
+        raise MemKBError("CONFIG_CONFLICT", "Initialize the workspace before scanning notes")
     try:
         vault_fd = os.open(paths.vault_root, _DIRECTORY_FLAGS)
     except OSError as error:
@@ -242,7 +264,7 @@ def scan_vault(paths: Optional[RuntimePaths] = None, *, stable: bool = False) ->
         try:
             root_stamp = _directory_stamp(os.fstat(vault_fd))
             directory_stamps = {}
-            for directory in KNOWLEDGE_DIRECTORIES:
+            for directory in knowledge_directories(paths.config):
                 if not _scan_directory(paths, vault_fd, Path(directory), notes, directory_stamps, stable=stable):
                     missing.append(directory)
             current_root = paths.vault_root.lstat()
@@ -278,6 +300,7 @@ def _map_item(note: Note) -> dict:
         "labels": list(note.labels),
         "anomalies": list(note.anomalies),
         "parse_error": note.parse_error,
+        "invocation_mode": note.invocation_mode,
     }
 
 
@@ -289,14 +312,18 @@ def _counts(notes: list) -> dict:
 
 
 def kb_map(
-    *, include_drafts: bool = False, max_recent_per_type: int = 5,
+    *, include_drafts: bool = False, include_explicit: bool = False, max_recent_per_type: int = 5,
     paths: Optional[RuntimePaths] = None,
 ) -> dict:
     """Build a small map of verified and unmarked notes, with drafts on request."""
     _require_flag("include_drafts", include_drafts)
+    _require_flag("include_explicit", include_explicit)
     if type(max_recent_per_type) is not int or not 1 <= max_recent_per_type <= 20:
         raise MemKBError("INVALID_ARGUMENT", "max_recent_per_type must be an integer from 1 to 20")
-    return map_snapshot(sync_index(paths=paths), include_drafts, max_recent_per_type)
+    paths = _index_paths(paths)
+    result = map_snapshot(sync_index(paths=paths), include_drafts, max_recent_per_type, include_explicit)
+    _verify_workspace(paths)
+    return result
 
 
 def _updated_at_order(value):
@@ -311,22 +338,32 @@ def _recent_notes(notes):
     return sorted(notes, key=lambda note: (-_updated_at_order(note.updated_at), note.rel_path))
 
 
-def map_snapshot(snapshot: VaultSnapshot, include_drafts: bool, max_recent_per_type: int) -> dict:
+def _mode_visible(note: Note, include_explicit: bool) -> bool:
+    return note.invocation_mode is not None and (include_explicit or note.invocation_mode != EXPLICIT_INVOCATION_MODE)
+
+
+def map_snapshot(
+    snapshot: VaultSnapshot, include_drafts: bool, max_recent_per_type: int, include_explicit: bool = False,
+) -> dict:
     """Build the map from an existing scan (also used by the index)."""
     notes = [entry.note for entry in snapshot.notes]
     recent = _recent_notes(notes)
     types = {}
-    for doc_type in FORMAL_DIRECTORIES.values():
+
+    def recent_items(group):
+        visible = [
+            note for note in group
+            if _in_visibility(note, include_drafts, False) and _mode_visible(note, include_explicit)
+        ]
+        return [_map_item(note) for note in visible[:max_recent_per_type]]
+
+    for doc_type in DOC_TYPES:
         matching = [note for note in recent if note.doc_type == doc_type]
         counts = Counter(note.effective_status for note in matching)
-        visible = [
-            note for note in matching
-            if note.default_visible or (include_drafts and note.effective_status == "draft")
-        ]
         section = {
             "verified_count": counts["verified"],
             "unmarked_formal_count": counts["unmarked_formal"],
-            "recent": [_map_item(note) for note in visible[:max_recent_per_type]],
+            "recent": recent_items(matching),
         }
         if include_drafts:
             section["draft_count"] = counts["draft"]
@@ -336,14 +373,16 @@ def map_snapshot(snapshot: VaultSnapshot, include_drafts: bool, max_recent_per_t
         untyped = [note for note in recent if note.effective_status == "draft" and not note.doc_type]
         result["untyped_drafts"] = {
             "count": len(untyped),
-            "recent": [_map_item(note) for note in untyped[:max_recent_per_type]],
+            "recent": recent_items(untyped),
         }
     return result
 
 
 def diagnose_vault(paths: Optional[RuntimePaths] = None) -> dict:
     """Report Vault anomalies without opening or modifying any SQLite file."""
+    paths = _index_paths(paths)
     snapshot = scan_vault(paths)
+    _verify_workspace(paths)
     notes = [entry.note for entry in snapshot.notes]
     anomalies = Counter(code for note in notes for code in note.anomalies)
     return {
@@ -613,7 +652,6 @@ def _check_index_files(paths):
 
 @contextmanager
 def _synchronized_index(paths):
-    paths = _index_paths(paths)
     try:
         with _sync_lock(paths):
             snapshot = scan_vault(paths)
@@ -636,7 +674,7 @@ def _synchronized_index(paths):
 
 def sync_index(*, paths: Optional[RuntimePaths] = None) -> VaultSnapshot:
     """Refresh the derived index from one complete, serialized Vault scan."""
-    with _synchronized_index(paths) as (snapshot, _):
+    with _synchronized_index(_index_paths(paths)) as (snapshot, _):
         return snapshot
 
 
@@ -851,15 +889,16 @@ def _note_result(
 
 def kb_search(
     *, query: str, doc_type: Optional[str] = None, tags: Optional[list] = None,
-    include_drafts: bool = False, include_deprecated: bool = False, limit: int = 10,
+    include_drafts: bool = False, include_deprecated: bool = False, include_explicit: bool = False, limit: int = 10,
     paths: Optional[RuntimePaths] = None,
 ) -> dict:
     """Synchronize and return ranked summaries of the visible matches."""
     _require_text("query", query)
     _require_flag("include_drafts", include_drafts)
     _require_flag("include_deprecated", include_deprecated)
-    if doc_type is not None and doc_type not in FORMAL_DIRECTORIES.values():
-        raise MemKBError("INVALID_ARGUMENT", "doc_type must be research, decision, playbook, concept or kit")
+    _require_flag("include_explicit", include_explicit)
+    if doc_type is not None and doc_type not in DOC_TYPES:
+        raise MemKBError("INVALID_ARGUMENT", f"doc_type must be one of {', '.join(DOC_TYPES)}")
     if tags is not None:
         if not isinstance(tags, list):
             raise MemKBError("INVALID_ARGUMENT", "tags must be an array of strings")
@@ -875,14 +914,19 @@ def kb_search(
     resolved_paths = _index_paths(paths)
     with _synchronized_index(resolved_paths) as (snapshot, connection):
         by_path = {entry.note.rel_path: entry.note for entry in snapshot.notes}
-        successors = _successors(by_path.values())
+        # Choose first, then hide unavailable replacements without falling back to older ones.
+        successors = {
+            key: note for key, note in _successors(by_path.values()).items()
+            if _mode_visible(note, include_explicit)
+        }
         connection.create_function("updated_at_order", 1, _updated_at_order, deterministic=True)
         for row in connection.execute(statement, parameters):
             note = by_path[row["rel_path"]]
-            if required_tags.issubset(note.tags):
+            if required_tags.issubset(note.tags) and _mode_visible(note, include_explicit):
                 result.append(_note_result(note, successors, paths=resolved_paths, include_tool_hint=True))
                 if len(result) == limit:
                     break
+    _verify_workspace(resolved_paths)
     return {"results": result}
 
 
@@ -1024,6 +1068,7 @@ def kb_read(
         warnings.extend(inspection["warnings"])
         result["warnings"] = warnings
 
+    _verify_workspace(paths)
     if not snapshot.missing_directories:
         # The index connection and sync lock have closed. Usage accounting is best effort.
         with suppress(Exception):
@@ -1031,4 +1076,5 @@ def kb_read(
                 paths, current, others, client=client,
                 snapshot_current=lambda: _snapshot_current_for_stats(paths, snapshot),
             )
+    _verify_workspace(paths)
     return result

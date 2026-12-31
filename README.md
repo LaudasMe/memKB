@@ -3,8 +3,8 @@
 **memKB** 让同一台机器上的 Codex、Antigravity、DeepSeek Harness 等 AI Agent 共享你的长期偏好和 Obsidian 知识库。换一个 Agent 或开启新会话后，仍可按需读取同一份偏好、查找知识笔记或保存待审核的草稿。其他宿主可以通过 CLI 或 MCP stdio 接入。
 
 - **偏好记忆**保存用户明确确认的长期偏好，并为还需确认的偏好提供候选箱。Agent 通过 SQLite 读取，用户可查看生成的 `views/USER.md`。
-- **知识库**用 Obsidian Markdown 保存调研、决策、操作指南、概念和复用模板。Agent 可以检索和写草稿，正式笔记由用户审核。
-- **当前源码版本为 `1.3.1`**。程序只依赖 Python 标准库，CLI 与 MCP stdio 共用 10 个业务工具，无需 API Key 即可使用 memKB 本身。
+- **知识库**用 Obsidian Markdown 保存调研、决策、操作指南、概念、复用模板和案例。Agent 可以检索和写草稿，正式笔记由用户审核。
+- **当前源码版本为 `1.4.0`**。程序只依赖 Python 标准库，CLI 与 MCP stdio 共用 10 个业务工具，无需 API Key 即可使用 memKB 本身。
 
 ---
 
@@ -34,8 +34,8 @@ cd memKB
 
 `install.sh` 会完成以下操作：
 1. 软链命令入口到 `~/.local/bin/memkb`（使用 `python3 -I -B` 隔离外部 `PYTHONPATH`）
-2. 复制通用 Skill 到 `~/.agents/skills/memory-kb/SKILL.md`
-3. 初始化状态目录 `MEMKB_ROOT`（默认 `~/.memkb`）与 Vault 目录 `MEMKB_VAULT`（默认 `~/Documents/AgentKB`），创建目录骨架、本地 Git 仓库、`.gitignore`、`INDEX.md`、`治理看板.base` 和 5 类 `_templates/*.md`
+2. 首次安装时复制通用 Skill 到 `~/.agents/skills/memory-kb/SKILL.md`
+3. 初始化状态目录 `MEMKB_ROOT`（默认 `~/.memkb`）与 Vault 目录 `MEMKB_VAULT`（默认 `~/Documents/AgentKB`），创建目录骨架、本地 Git 仓库、`.gitignore`、`INDEX.md`、`治理看板.base` 和 6 类 `_templates/*.md`
 4. 完成后自动输出 `print-config`（三端可复制 MCP 配置片段）和 `doctor`（只读体检 JSON）
 
 > **注意**：`install.sh` **不会**自动修改 Codex、Antigravity 或 DeepSeek Harness 的宿主配置文件；请按输出的 `print-config` 片段手动完成接入。
@@ -48,9 +48,11 @@ memkb pref read
 memkb kb map
 ```
 
-也可以从 [GitHub Releases](https://github.com/LaudasMe/memKB/releases/tag/v1.3.1) 获取发布压缩包和校验文件。已安装旧版本的用户可查看[升级与回滚指南](UPGRADE.md)。
+使用版本包时，请先阅读[升级与回滚指南](UPGRADE.md)，使用目标版本提供的升级脚本。
 
-### 从 V1.0 升级模板与骨架资产
+### 从旧版源码升级模板与目录
+
+先暂停共用工作区的旧版 MCP、CLI 写入和索引同步。普通 init 只修复旧库已启用的目录。已有同名案例目录时，先核对预览范围和[确认步骤](UPGRADE.md)。
 
 ```sh
 # 预览可安全升级的未修改原始资产
@@ -113,14 +115,15 @@ AgentKB/
 ├── 30-playbooks/    # type: playbook
 ├── 40-concepts/     # type: concept
 ├── 50-kits/         # type: kit（复用模板说明卡，V1.1 新增）
+├── 60-cases/        # type: case（具体实践、结果与证据）
 ├── _assets/         # 受管附件目录（默认子目录 _assets/kits/，不进入索引）
-├── _templates/      # 5 类笔记模板骨架（Agent 写草稿时按当前模板动态校验 ## 章节）
+├── _templates/      # 6 类笔记模板骨架（Agent 写草稿时按当前模板动态校验 ## 章节）
 ├── INDEX.md         # 主题地图
-└── 治理看板.base    # Obsidian Bases 看板视图（含待审草稿 / 缺元数据 / 已废弃 / 复用模板）
+└── 治理看板.base    # Obsidian Bases 看板视图（案例库 / 待审草稿 / 缺元数据待整理 / 已废弃归档 / 复用模板）
 ```
 
 **V1.1 核心变化**：
-- **草稿正文结构守门**：`kb_write_draft` 动态读取当前 Vault `_templates/<doc_type>.md` 的必需 `##` 章节，拦截缺节、空节、占位符空壳和重复节（不强制 H1、不限制顺序、允许追加额外 `##` 节）；未保存的失败请求不占用 `request_id`。
+- **草稿正文结构守门**：`kb_write_draft` 动态读取当前 Vault `_templates/<doc_type>.md` 的必需 `##` 章节，拦截缺节、空节、占位符空壳和重复节（不强制 H1、不限制顺序、允许追加额外 `##` 节）。重试前请核对请求登记状态。
 - **复用模板套件（`kit`）**：说明卡放 `50-kits/`，独立模板文件或子目录套件放 `_assets/`（如 `_assets/kits/`）；支持 `template_files`、`file_format`（声明/自动推断对比）与 `template_version`，读写均严格拦截路径越界与跳出 `_assets/` 的符号链接，草稿期允许占位路径，`doctor` 提供断链与孤儿附件只读巡检（仅被 `deprecated` 说明卡引用的附件单列为历史引用）。
 
 ### 3. 可选的本机工具入口
@@ -172,7 +175,7 @@ memKB/
 ├── scripts/                   # 安装、版本升级与回滚脚本
 ├── assets/
 │   ├── skill/memory-kb/       # 跨 Codex / AGY / DSH 通用 Skill
-│   └── vault/                 # 默认 Vault 资产（INDEX.md、治理看板.base、5 类 _templates/）
+│   └── vault/                 # 默认 Vault 资产（INDEX.md、治理看板.base、6 类 _templates/）
 ├── memkb/                     # Python 源码
 │   ├── __init__.py            # 程序版本与状态库 schema 版本
 │   ├── __main__.py            # python3 -m memkb 入口
@@ -208,7 +211,47 @@ memKB/
 
 ---
 
+## 保存和复用案例
+
+例如，用户要求保存一次售后试点时，先检查标题、标签、摘要、正文、链接和来源中的客户名称、联系人和敏感数字。以下示例使用虚构材料。为每次独立保存分配唯一请求号，重试时保留原始参数。
+
+```sh
+memkb kb write-draft --request-id example-after-sales-01 --doc-type case \
+  --title 售后分派试点 --summary 试点人员反馈分派更快 --tags 售后 试点 \
+  --invocation-mode reference --source-note 脱敏试点记录 --body-md '## 背景与目标
+试点团队希望缩短故障分派时间。
+## 具体做法
+团队按故障类别预分派并人工复查。
+## 结果与证据
+试点人员在复盘记录中反馈分派更快，未记录前后耗时。
+## 经验与启示
+下一次试点应先采集基线。'
+```
+
+核对回执的 `note_id`、`rel_path`、`saved` 和 `indexed`。在 Obsidian 打开待审草稿，核对证据后把状态改为 `verified`，再移入 `60-cases/`。留在收件箱的文件仍按草稿处理。正式目录里未填状态的案例默认可见，须保留“状态未填写”说明。废弃时将状态改为 `deprecated`。
+
+```sh
+memkb kb search --query 售后 --doc-type case --tags 售后 试点
+memkb kb read --target '<搜索返回的稳定 ID>' --section 结果与证据
+memkb stats --type case --window 30d --json
+```
+
+六类知识都可以在文件头逐篇填写 `invocation_mode`。Agent 每次采用前都要读最新原文。模式控制发现和使用方式，文件访问、运行工具、覆盖、披露和发布都要另行核实授权。
+
+| 属性 | 何时使用 |
+| --- | --- |
+| 省略或 `auto` | 默认发现，核实条件后引用事实或采用适用指南与套件 |
+| `explicit` | 用户要求查库、解释或使用指定条目时，可在 search、map 加 `--include-explicit`。用户明确指定本次使用后才可加入交付或套用 |
+| `reference` | 可以引用核实的事实，即使用户点名也只能解释流程 |
+| 空值或非法值 | 通过 doctor 定位 `INVALID_INVOCATION_MODE`。按 ID 或路径读取查错。删除整个属性或填 `auto` 才能恢复默认 |
+
+草稿与废弃状态另需 `--include-drafts`、`--include-deprecated`，按目标读取用 `--allow-draft`、`--allow-deprecated`。地图只列活跃及按需展示的草稿，模式只过滤近期列表。损坏的收件箱文件可按路径加 `--allow-draft` 查错。案例提供历史事实，操作步骤应查适用指南。内部引用注明标题及 ID 或相对路径，对外交付移除内部标识和未授权信息，只陈述可证实的结果。
+
+若 `saved=true` 而 `indexed=false`，请记录已保存的路径和索引告警。回执不明时只用原号与原参核对，省略模式与显式 auto 的请求哈希不同。仅正文校验的 `retry_with_new_request_id` 明确为 false 时，可在事实充分的前提下原号修正一次。明确为 true 时，保留旧登记并在修正后换号。标志缺失或结果仍有疑问时停止，按[恢复指引](UPGRADE.md)处理。
+
 ## 开发与测试
+
+两个历史升级测试使用 Git 中的 v1.3.0 和 v1.3.1 原始提交。请在包含两份历史对象的源码仓中运行。
 
 ```sh
 python3 -I -B tests/run_isolated.py
@@ -223,6 +266,7 @@ python3 -I -B tests/run_isolated.py
 
 ## 版本记录
 
+- `v1.4.0`：新增案例库、逐篇调用模式、五视图看板及旧库收录确认
 - `v1.3.1`：补充升级与回滚脚本及使用指南
 - `v1.3.0`：支持从 `playbook` 笔记发现受控的本机工具入口
 - `1.2.0`：记录本机笔记读取并提供 `memkb stats` 报告

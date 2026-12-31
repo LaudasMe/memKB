@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from helpers import REPO, isolated_workspace, snapshot_paths
 from memkb import kb_store, stats_report, usage_stats
-from memkb.runtime import resolve_runtime_paths
+from memkb.runtime import MemKBError, resolve_runtime_paths
 
 _AS_OF = datetime(2026, 12, 25, tzinfo=timezone.utc)
 _TARGET = "10-research/target.md"
@@ -178,6 +178,48 @@ class StatsReportAcceptance(unittest.TestCase):
         self.assertEqual(report["active_ranking"], [])
         self.assertEqual(report["governance"], {group: [] for group in _GROUPS})
         return report
+
+    def test_at_case_05_current_eligibility_and_utc_read_counts(self):
+        _init(self.workspace)
+        self.note()
+        for key, status in (("marked", "verified"), ("plain", None), ("draft", "draft"),
+                            ("retired", "deprecated"), ("dup", "verified"), ("alias", "verified")):
+            self.note(f"60-cases/{key}.md", note_id="dup" if key == "alias" else key, status=status,
+                      title=key, extra="type: case")
+        self.output("kb", "search", "--query", "successful", "--doc-type", "case")
+        self.output("kb", "map", "--include-drafts")
+        self.assertEqual("not_started", self.report("--type", "case")["status"])
+        self.read_at(_AS_OF - timedelta(days=31), "plain", client="cli")
+        self.read_at(_AS_OF, "marked", client="cli")
+        self.read_at(_AS_OF, "marked", section="Section", client="cli")
+        self.read_at(_AS_OF, "plain", client="agy")
+        self.read_at(_AS_OF, "retired", allow_deprecated=True)
+        self.read_at(_AS_OF, "draft", allow_draft=True)
+        self.read_at(_AS_OF, "60-cases/dup.md", target_kind="path")
+        self.read_at(_AS_OF)
+        with self.assertRaises(MemKBError) as raised:
+            self.read_at(_AS_OF, "marked", section="Absent")
+        self.assertEqual(["Section"], raised.exception.details["available_headings"])
+        with patch.object(usage_stats, "_connect", side_effect=sqlite3.OperationalError("read-only")) as blocked:
+            self.assertEqual(_BODY, self.read_at(_AS_OF, "marked")["body_md"])
+            blocked.assert_called_once()
+        report = self.report("--type", "case")
+        self.assertEqual(("case", "30d", 2), (report["doc_type"], report["window"], report["formal_note_count"]))
+        self.assertEqual([("marked", 2), ("plain", 1)],
+                         [(row["title"], row["read_count"]) for row in report["active_ranking"]])
+        text = self.output("stats", "--type", "case", as_of=_AS_OF)
+        self.assertIn("统计范围 case · 正式笔记 2 篇", text)
+        self.assertIn("近 30 个 UTC 自然日", text)
+        self.assertIn("60-cases/marked.md · marked · 活跃 1 天 · 读取 2 次", text)
+        self.assertIn("60-cases/plain.md · plain [状态未填写] · 活跃 1 天 · 读取 1 次", text)
+        top = self.report("--type", "case", "--window", "90d", "--top", "1")["active_ranking"]
+        self.assertEqual([("plain", 2, 2)], [(row["title"], row["read_count"], row["active_days"]) for row in top])
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual([("id:draft", "draft", 1), ("id:retired", "deprecated", 1)], connection.execute(
+                "SELECT note_key, read_status, read_count FROM daily_reads WHERE read_status != 'formal' ORDER BY note_key"
+            ).fetchall())
+        self.note("60-cases/draft.md", note_id="draft", title="promoted")
+        self.assertEqual(report["active_ranking"], self.report("--type", "case")["active_ranking"])
 
     def test_a01_warming_up_at_14_days_does_not_age_old_notes(self):
         _init(self.workspace)

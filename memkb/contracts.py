@@ -5,6 +5,7 @@ import subprocess
 from dataclasses import dataclass
 from importlib import import_module
 
+from .kb_parser import DEFAULT_INVOCATION_MODE, DOC_TYPES, INVOCATION_MODES
 from .runtime import MemKBError
 
 
@@ -51,16 +52,18 @@ def _strings(description, **constraints):
 
 _SCOPE = _string("Preference scope. V1 supports GLOBAL.", default="GLOBAL")
 _CLIENTS = ("codex", "agy", "dsh", "cli")
-_DOC_TYPES = ("research", "decision", "playbook", "concept", "kit")
 _REQUEST_ID = _string("Unique identifier for this write. Reuse only for an identical retry.")
 _DRAFT_REQUEST_ID = _string(
-    "Unique identifier for this draft write. Reuse for an identical retry, or reuse after a new "
-    "request failed validation without being saved."
+    "Unique identifier for this draft write. Retry an uncertain outcome with the same ID and "
+    "identical arguments, including whether invocation_mode was supplied. If the body failed validation, "
+    "follow details.retry_with_new_request_id: false allows one correction with this ID, true requires "
+    "a new ID for the correction. Do not change IDs if the flag is absent."
 )
 _PREF_ID = _string("Stable preference ID.")
 _CANDIDATE_ID = _string("Stable candidate ID.")
 _EXPECTED_VERSION = _integer("Current version of the record being changed.")
 _INCLUDE_DRAFTS = _flag("Include unreviewed drafts.")
+_INCLUDE_EXPLICIT = _flag("Include explicit notes only when the user asks to find or use them.")
 _REVOKED_CONFIRMATION = {
     "confirm_revoked_pref_id": _string("Explicitly confirmed revoked preference ID. Supply with its version."),
     "confirm_revoked_version": _integer("Explicitly confirmed revoked version. Supply with its preference ID."),
@@ -123,14 +126,16 @@ TOOLS = {
         }, ("request_id", "candidate_id", "expected_version", "decision", "resolved_by_client")),
         Tool("kb_map", "map", "Return Vault counts, recent notes and exception counts.", {
             "include_drafts": _INCLUDE_DRAFTS,
+            "include_explicit": _INCLUDE_EXPLICIT,
             "max_recent_per_type": _integer("Maximum recent notes per type.", default=5, maximum=20),
         }),
         Tool("kb_search", "search", "Search the Vault and return matching note summaries.", {
             "query": _string("Search terms."),
-            "doc_type": _string("Restrict results to one note type.", enum=_DOC_TYPES),
+            "doc_type": _string("Restrict results to one note type.", enum=DOC_TYPES),
             "tags": _strings("Tags that all results must have."),
             "include_drafts": _INCLUDE_DRAFTS,
             "include_deprecated": _flag("Include deprecated notes."),
+            "include_explicit": _INCLUDE_EXPLICIT,
             "limit": _integer("Maximum number of matches to return.", default=10, maximum=50),
         }, ("query",)),
         Tool("kb_read", "read", "Read a current Vault note or its named Markdown section.", {
@@ -143,7 +148,12 @@ TOOLS = {
         Tool("kb_write_draft", "write-draft", "Save a new Markdown draft for manual review.", {
             "request_id": _DRAFT_REQUEST_ID,
             "title": _string("Draft title."),
-            "doc_type": _string("Intended note type.", enum=_DOC_TYPES),
+            "doc_type": _string("Intended note type.", enum=DOC_TYPES),
+            "invocation_mode": _string(
+                f"Optional per-note mode. Omit to leave the field absent (read as {DEFAULT_INVOCATION_MODE}). "
+                "Explicit notes require user selection. Reference notes are for information only.",
+                enum=INVOCATION_MODES,
+            ),
             "summary": _string("Short summary of the note."),
             "body_md": _string(
                 "Draft body in Markdown aligned with the Vault template's required H2 sections "
@@ -153,7 +163,8 @@ TOOLS = {
                 "decision=[背景, 决策与理由, 影响]; "
                 "playbook=[适用条件, 操作步骤, 结果验证]; "
                 "concept=[定义, 使用场景, 示例]; "
-                "kit=[适用场景, 使用方法, 结构与占位符说明]."
+                "kit=[适用场景, 使用方法, 结构与占位符说明]; "
+                "case=[背景与目标, 具体做法, 结果与证据, 经验与启示]."
             ),
             "tags": _strings("One or more tags.", minItems=1),
             "sources": _strings("Sources used to write this draft."),

@@ -10,7 +10,9 @@ Usage:
 Options:
   --dry-run                Preview upgrade/rollback actions without writing files
   --sync-skill             Back up and replace ~/.agents/skills/memory-kb/SKILL.md
-  --tools-root <abs_path>  Bind optional external tools_root via `memkb init --tools-root`
+  --adopt-existing-cases <absolute_vault_path>
+                           Include all of 60-cases/ and its subdirectories
+  --tools-root <abs_path>  Bind optional external tools_root during upgrade
   --rollback <vX.Y.Z>      Switch ~/.local/bin/memkb back to an existing version dir
   --restore-skill <file>   With --rollback, restore SKILL.md from a backup file
   -h, --help               Show this help message
@@ -70,6 +72,7 @@ atomic_copy_skill() {
 
 DRY_RUN=0
 SYNC_SKILL=0
+ADOPT=""
 TOOLS_ROOT=""
 ROLLBACK_VER=""
 RESTORE_SKILL=""
@@ -82,6 +85,11 @@ while [ $# -gt 0 ]; do
             ;;
         --sync-skill)
             SYNC_SKILL=1
+            ;;
+        --adopt-existing-cases)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "--adopt-existing-cases requires an absolute Vault path"
+            ADOPT="$2"
+            shift
             ;;
         --tools-root)
             [ $# -ge 2 ] || die "--tools-root requires a path"
@@ -118,10 +126,10 @@ verify_python
 VERSIONS_DIR="$HOME/.local/share/memkb/versions"
 BIN_LINK="$HOME/.local/bin/memkb"
 SKILL_DST="$HOME/.agents/skills/memory-kb/SKILL.md"
-BACKUP_DIR="$HOME/.memkb/backups"
 
 # Rollback mode
 if [ -n "$ROLLBACK_VER" ]; then
+    [ -z "$ADOPT" ] || die "--rollback cannot adopt cases"
     [ -z "$TARBALL" ] || die "--rollback cannot be combined with a tarball path"
     case "$ROLLBACK_VER" in
         */*|"."|".."|"") die "invalid rollback version: $ROLLBACK_VER" ;;
@@ -177,89 +185,102 @@ esac
 
 verify_checksum "$TARBALL_ABS"
 
-TARGET_DIR="$VERSIONS_DIR/$VER"
-STAGING_DIR=""
-cleanup() {
-    if [ -n "$STAGING_DIR" ] && [ -d "$STAGING_DIR" ]; then
-        rm -rf -- "$STAGING_DIR"
-    fi
-}
-trap cleanup EXIT INT TERM
+# Run the package's own core, even for a preview. Never call the old installed
+# command to decide which Vault resources can be delivered.
+python3 -I -B - "$TARBALL_ABS" "$VER" "$DRY_RUN" "$SYNC_SKILL" "$TOOLS_ROOT" "$ADOPT" <<'PY'
+import json
+import shutil
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+archive, version, dry, sync, tools, adopt = sys.argv[1:]
+preview = dry == "1"
+home = Path.home().resolve()
+versions = home / ".local/share/memkb/versions"
+target = versions / version
+
+
+def extract(staging):
+    with tarfile.open(archive, "r:gz") as package:
+        for entry in package:
+            path = Path(entry.name)
+            if path.is_absolute() or ".." in path.parts or not (entry.isfile() or entry.isdir()):
+                raise ValueError(f"Unsafe release entry: {entry.name}")
+            if len(path.parts) < 2:
+                if entry.isdir():
+                    continue
+                raise ValueError(f"Missing release directory: {entry.name}")
+            item = staging.joinpath(*path.parts[1:])
+            if entry.isdir():
+                item.mkdir(parents=True, exist_ok=True)
+            else:
+                item.parent.mkdir(parents=True, exist_ok=True)
+                with package.extractfile(entry) as source, item.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
+                item.chmod(0o755 if entry.mode & 0o111 else 0o644)
+    (staging / "bin/memkb").chmod(0o755)
+
+
+def install(staging):
+    sys.path.insert(0, str(staging))
+    import memkb
+    if version != f"v{memkb.__version__}" or memkb.__version__ != "1.4.0":
+        raise ValueError(f"Expected the v1.4.0 release, got {version} ({memkb.__version__})")
+    from memkb import ops, runtime
+    try:
+        paths = runtime.resolve_runtime_paths()
+        for root in (paths.state_root, paths.vault_root):
+            if runtime.paths_overlap(root, target):
+                raise runtime.MemKBError("PATH_BOUNDARY_VIOLATION", f"Release overlaps workspace: {target}")
+        parent = home
+        for part in target.relative_to(home).parts:
+            parent = parent / part
+            ops.check_real_directory(parent)
+        if target.exists():
+            # Never silently combine different packages published under the same name.
+            for item in staging.rglob("*"):
+                relative = item.relative_to(staging)
+                existing = target / relative
+                if item.is_dir():
+                    ops.check_real_directory(existing)
+                elif ops.regular_contents(existing) != item.read_bytes():
+                    raise ValueError(f"Existing release differs from archive: {existing}")
+            print(f"skip    {target} (already extracted)")
+        else:
+            print(f"unpack  {archive} -> {target}")
+            if not preview:
+                with ops.ensure_private_directory(home, versions):
+                    with tempfile.TemporaryDirectory(dir=versions) as parent:
+                        incoming = Path(parent) / version
+                        shutil.copytree(staging, incoming)
+                        incoming.rename(target)
+        report = ops.install_workspace(
+            dry_run=preview, upgrade_templates=True, adopt_existing_cases=adopt or None,
+            sync_skill=sync == "1", tools_root=tools or None, release_entry=target / "bin/memkb",
+        )
+        for step in report.steps:
+            print(f"{step.action:7} {step.path} ({step.reason})")
+    except runtime.MemKBError as error:
+        print(f"{error.code}: {error}", file=sys.stderr)
+        if error.details:
+            print(json.dumps(error.details, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)
+
+
+try:
+    with tempfile.TemporaryDirectory(prefix="memkb-release-", dir="/tmp") as directory:
+        staging = Path(directory)
+        extract(staging)
+        install(staging)
+except (OSError, ValueError, tarfile.TarError, ImportError) as error:
+    raise SystemExit(f"UPGRADE_ERROR: {error}")
+PY
 
 if [ "$DRY_RUN" -eq 1 ]; then
-    if [ -d "$TARGET_DIR" ]; then
-        printf '[dry-run] skip   %s (already extracted)\n' "$TARGET_DIR"
-    else
-        printf '[dry-run] unpack %s -> %s\n' "$TARBALL_ABS" "$TARGET_DIR"
-    fi
-    printf '[dry-run] link   %s -> %s/bin/memkb\n' "$BIN_LINK" "$TARGET_DIR"
-    if [ ! -f "$SKILL_DST" ]; then
-        printf '[dry-run] skill  create %s (missing)\n' "$SKILL_DST"
-    elif [ "$SYNC_SKILL" -eq 1 ]; then
-        printf '[dry-run] skill  backup and sync %s (if changed)\n' "$SKILL_DST"
-    else
-        printf '[dry-run] skill  preserve %s (pass --sync-skill to back up & update)\n' "$SKILL_DST"
-    fi
-    if [ -n "$TOOLS_ROOT" ]; then
-        printf '[dry-run] init   %s init --tools-root %s\n' "$BIN_LINK" "$TOOLS_ROOT"
-    fi
     printf '[dry-run] check  %s doctor\n' "$BIN_LINK"
     exit 0
 fi
-
-# 1. Extract into staging and verify version before moving into place
-if [ -d "$TARGET_DIR" ]; then
-    [ -x "$TARGET_DIR/bin/memkb" ] || die "existing directory is incomplete: $TARGET_DIR"
-    printf 'skip   %s (already extracted)\n' "$TARGET_DIR"
-else
-    mkdir -p -- "$VERSIONS_DIR"
-    STAGING_DIR="$VERSIONS_DIR/.${VER}.$$.staging"
-    mkdir -p -- "$STAGING_DIR"
-    tar -xzf "$TARBALL_ABS" --strip-components=1 -C "$STAGING_DIR"
-    [ -f "$STAGING_DIR/bin/memkb" ] || die "archive is missing bin/memkb"
-    chmod +x "$STAGING_DIR/bin/memkb"
-    if [ -f "$STAGING_DIR/scripts/install.sh" ]; then
-        chmod +x "$STAGING_DIR/scripts/install.sh"
-    fi
-    if [ -f "$STAGING_DIR/scripts/upgrade.sh" ]; then
-        chmod +x "$STAGING_DIR/scripts/upgrade.sh"
-    fi
-    PKG_VER="$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import memkb; print(memkb.__version__)' "$STAGING_DIR")" \
-        || die "failed to import memkb from extracted archive"
-    printf 'unpack %s -> %s (version %s)\n' "$TAR_NAME" "$TARGET_DIR" "$PKG_VER"
-    mv -- "$STAGING_DIR" "$TARGET_DIR"
-    STAGING_DIR=""
-fi
-
-# 2. Switch command symlink atomically
-atomic_link "$TARGET_DIR/bin/memkb" "$BIN_LINK"
-printf 'link   %s -> %s/bin/memkb\n' "$BIN_LINK" "$TARGET_DIR"
-
-# 3. Handle Skill safely (never silently overwrite customized Skill)
-NEW_SKILL="$TARGET_DIR/assets/skill/memory-kb/SKILL.md"
-if [ -f "$NEW_SKILL" ]; then
-    if [ ! -f "$SKILL_DST" ]; then
-        atomic_copy_skill "$NEW_SKILL" "$SKILL_DST"
-        printf 'skill  created %s\n' "$SKILL_DST"
-    elif cmp -s -- "$SKILL_DST" "$NEW_SKILL"; then
-        printf 'skill  up-to-date %s\n' "$SKILL_DST"
-    elif [ "$SYNC_SKILL" -eq 1 ]; then
-        mkdir -p -- "$BACKUP_DIR"
-        STAMP="$(date +%Y%m%d-%H%M%S)"
-        BAK="$BACKUP_DIR/SKILL.md.pre-${VER}-${STAMP}.bak"
-        cp -p -- "$SKILL_DST" "$BAK"
-        atomic_copy_skill "$NEW_SKILL" "$SKILL_DST"
-        printf 'skill  synced %s (backup: %s)\n' "$SKILL_DST" "$BAK"
-    else
-        printf 'skill  preserved %s (differs from %s; rerun with --sync-skill or merge manually)\n' "$SKILL_DST" "$VER"
-    fi
-fi
-
-# 4. Optional tools_root binding
-if [ -n "$TOOLS_ROOT" ]; then
-    "$BIN_LINK" init --tools-root "$TOOLS_ROOT"
-fi
-
-# 5. Read-only health check
 "$BIN_LINK" doctor
 printf '\nUpgrade complete. Restart running memkb MCP hosts (Codex / Antigravity / DSH).\n'

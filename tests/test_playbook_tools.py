@@ -101,7 +101,7 @@ class PlaybookToolTests(unittest.TestCase):
             "a\0b", "a\nb", "a\tb", "a\x1fb", "a\x7fb",
         )
         with patch.object(kb_draft, "draft_lock", wraps=kb_draft.draft_lock) as lock:
-            for doc_type in ("research", "decision", "concept", "kit"):
+            for doc_type in ("research", "decision", "concept", "kit", "case"):
                 with self.subTest(doc_type=doc_type):
                     args = self.draft_args(doc_type=doc_type, tool_entrypoint="run.py")
                     if doc_type == "kit":
@@ -1261,7 +1261,7 @@ class PlaybookToolTests(unittest.TestCase):
         self.assertEqual("string", parameters["properties"]["tool_entrypoint"]["type"])
         self.assertNotIn("tool_entrypoint", parameters["required"])
         self.assertEqual({
-            "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits",
+            "10-research", "20-decisions", "30-playbooks", "40-concepts", "50-kits", "60-cases",
         }, set(kb_parser.FORMAL_DIRECTORIES))
         for directory in kb_parser.KNOWLEDGE_DIRECTORIES:
             self.assertTrue((self.ws.vault / directory).is_dir())
@@ -1464,6 +1464,7 @@ class PlaybookToolTests(unittest.TestCase):
             base_keys = {
                 "target_kind", "target", "title", "doc_type", "effective_status", "status_label",
                 "labels", "anomalies", "parse_error", "updated_at", "tags", "summary", "sources", "superseded_by",
+                "invocation_mode",
             }
             self.assertEqual({"results"}, set(result))
             by_id = {row["target"]: row for row in result["results"]}

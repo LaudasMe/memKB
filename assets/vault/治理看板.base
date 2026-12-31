@@ -12,6 +12,7 @@ views:
                 - 'file.inFolder("30-playbooks")'
                 - 'file.inFolder("40-concepts")'
                 - 'file.inFolder("50-kits")'
+                - 'file.inFolder("60-cases")'
             - 'note.status == "draft"'
     order:
       - file.name
@@ -32,6 +33,7 @@ views:
             - 'file.inFolder("10-research")'
             - 'file.inFolder("20-decisions")'
             - 'file.inFolder("30-playbooks")'
+            - 'file.inFolder("60-cases")'
             - 'file.inFolder("40-concepts")'
             - 'file.inFolder("50-kits")'
         - 'note.status != "deprecated"'
@@ -65,6 +67,7 @@ views:
             - 'file.inFolder("10-research")'
             - 'file.inFolder("20-decisions")'
             - 'file.inFolder("30-playbooks")'
+            - 'file.inFolder("60-cases")'
             - 'file.inFolder("40-concepts")'
             - 'file.inFolder("50-kits")'
         - 'note.status == "deprecated"'
@@ -89,6 +92,24 @@ views:
       - note.file_format
       - note.template_version
       - note.template_files
+      - note.updated_at
+      - note.summary
+    sort:
+      - property: note.updated_at
+        direction: DESC
+  - type: table
+    name: 案例库
+    filters:
+      and:
+        - 'file.inFolder("60-cases")'
+        - or:
+            - 'note.status == "verified"'
+            - 'if(note.status.isType("boolean"), "boolean", note.status).isEmpty()'
+    order:
+      - file.name
+      - note.title
+      - note.status
+      - note.tags
       - note.updated_at
       - note.summary
     sort:
