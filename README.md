@@ -1,10 +1,10 @@
 # memKB
 
-**memKB** 是面向本地多 Agent（Codex、Antigravity、DeepSeek Harness 及任意支持 CLI / MCP 的宿主）的单机跨 Agent 全局偏好记忆与 Obsidian 知识库引擎。
+**memKB** 让同一台机器上的 Codex、Antigravity、DeepSeek Harness 等 AI Agent 共享你的长期偏好和 Obsidian 知识库。换一个 Agent 或开启新会话后，仍可按需读取同一份偏好、查找知识笔记或保存待审核的草稿。其他宿主可以通过 CLI 或 MCP stdio 接入。
 
-- **当前版本**：`1.1.0`（`SCHEMA_VERSION = 1`，`INDEX_SCHEMA_VERSION = 1`）
-- **实现方式**：Python 3.9+ 标准库零第三方依赖，CLI 与原生 JSON-RPC 2.0 stdio MCP 共享同一套 10 工具契约
-- **核心架构**：SQLite 偏好库（`preferences.sqlite` + 只读视图 `views/USER.md`）+ Obsidian Markdown 知识库（默认 `~/Documents/AgentKB`）+ 可删重建的 SQLite FTS5 `trigram` 衍生索引（`kb-index.sqlite`）+ 独立草稿持久幂等库（`draft_state.sqlite`）
+- **偏好记忆**保存用户明确确认的长期偏好，并为还需确认的偏好提供候选箱。Agent 通过 SQLite 读取，用户可查看生成的 `views/USER.md`。
+- **知识库**用 Obsidian Markdown 保存调研、决策、操作指南、概念和复用模板。Agent 可以检索和写草稿，正式笔记由用户审核。
+- **当前源码版本为 `1.3.1`**。程序只依赖 Python 标准库，CLI 与 MCP stdio 共用 10 个业务工具，无需 API Key 即可使用 memKB 本身。
 
 ---
 
@@ -19,9 +19,12 @@
 
 ## 快速安装
 
-克隆仓库后在仓库根目录执行（安装脚本会自动检查 Python 版本并调用 `./bin/memkb install`）：
+克隆仓库，然后从仓库根目录预览并安装。安装会将命令软链指向这个目录，请把源码放在准备长期保留的位置。
 
 ```sh
+git clone https://github.com/LaudasMe/memKB.git
+cd memKB
+
 # 1. 先预览安装步骤（不写入任何文件）
 ./scripts/install.sh --dry-run
 
@@ -36,6 +39,16 @@
 4. 完成后自动输出 `print-config`（三端可复制 MCP 配置片段）和 `doctor`（只读体检 JSON）
 
 > **注意**：`install.sh` **不会**自动修改 Codex、Antigravity 或 DeepSeek Harness 的宿主配置文件；请按输出的 `print-config` 片段手动完成接入。
+
+安装后，可以直接验证偏好库与知识库。新建的工作区会显示空的偏好和笔记统计。
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+memkb pref read
+memkb kb map
+```
+
+也可以从 [GitHub Releases](https://github.com/LaudasMe/memKB/releases/tag/v1.3.1) 获取发布压缩包和校验文件。已安装旧版本的用户可查看[升级与回滚指南](UPGRADE.md)。
 
 ### 从 V1.0 升级模板与骨架资产
 
@@ -57,10 +70,16 @@ python3 -B -m memkb init
 
 ### 目录与绑定约束
 
-- `MEMKB_ROOT`：状态根目录，默认 `~/.memkb`（存放 `config.json`、`preferences.sqlite`、`draft_state.sqlite`、`kb-index.sqlite`、`views/USER.md`）
+- `MEMKB_ROOT`：状态根目录，默认 `~/.memkb`（存放 `config.json`、`preferences.sqlite`、`draft_state.sqlite`、`kb-index.sqlite`、`views/USER.md`，以及按需创建的 `usage_stats.sqlite`）
 - `MEMKB_VAULT`：知识库根目录，默认 `~/Documents/AgentKB`
 - 两个目录必须物理分离、不得互相包含或与宿主配置目录重叠
 - 同一 Vault 可重复执行 `init`；如需管理另一套 Vault，请为 `MEMKB_ROOT` 指定独立目录
+
+### 数据存放与宿主访问
+
+偏好、笔记、索引和阅读统计由 memKB 存在本机。`vault-snapshot` 把 Vault 提交到它自己的本地 Git 仓库。`backup` 备份偏好库和草稿状态库，Vault 笔记和附件需要另行备份。
+
+接入 MCP 后，宿主可以通过工具读取偏好和笔记。若宿主使用云端模型，请按宿主的数据处理规则决定哪些内容可供它读取。提交公开反馈前，请从日志和 `doctor` 输出中移除个人路径、笔记内容及凭据。
 
 ---
 
@@ -82,7 +101,9 @@ memkb doctor --dsh-config /path/to/cordis.patch.yml
 
 `doctor` 为**严格只读**检查，不会建库、写盘或触发懒同步，输出包括 Python / SQLite FTS5 `trigram`、命令入口、Skill、工作区绑定、Vault 与模板校验、`kit` 断链/孤儿资产巡检、三库健康状态与三端宿主配置诊断。
 
-### 2. Obsidian 知识库结构（V1.1）
+应用配置后重启对应宿主的 MCP 进程，再让 Agent 读取当前长期偏好，或列出知识库中的笔记类型。随仓库提供的 [`memory-kb` Skill](assets/skill/memory-kb/SKILL.md) 包含读取、草稿审核和偏好候选的使用规则。
+
+### 2. Obsidian 知识库结构
 
 ```text
 AgentKB/
@@ -102,6 +123,18 @@ AgentKB/
 - **草稿正文结构守门**：`kb_write_draft` 动态读取当前 Vault `_templates/<doc_type>.md` 的必需 `##` 章节，拦截缺节、空节、占位符空壳和重复节（不强制 H1、不限制顺序、允许追加额外 `##` 节）；未保存的失败请求不占用 `request_id`。
 - **复用模板套件（`kit`）**：说明卡放 `50-kits/`，独立模板文件或子目录套件放 `_assets/`（如 `_assets/kits/`）；支持 `template_files`、`file_format`（声明/自动推断对比）与 `template_version`，读写均严格拦截路径越界与跳出 `_assets/` 的符号链接，草稿期允许占位路径，`doctor` 提供断链与孤儿附件只读巡检（仅被 `deprecated` 说明卡引用的附件单列为历史引用）。
 
+### 3. 可选的本机工具入口
+
+`playbook` 笔记可以用 `tool_entrypoint` 声明一个相对于 `tools_root` 的单文件入口。先准备独立于状态目录和 Vault 的本机工具目录，再绑定并检查。
+
+```sh
+memkb init --tools-root /absolute/path/to/memkb-tools
+memkb doctor
+memkb kb search --query 关键词 --doc-type playbook
+```
+
+`kb_read` 可报告入口是否存在。是否执行脚本由宿主和用户决定，执行前应核实脚本内容及本次授权。
+
 ---
 
 ## 常用命令速查
@@ -120,6 +153,8 @@ AgentKB/
 
 ```sh
 memkb mcp                                       # 启动 MCP stdio 服务
+memkb stats --window 30d --top 10                # 只读查看近期笔记阅读活跃度
+memkb stats --json                              # 以 JSON 输出本机统计
 memkb backup --out /path/to/backup-dir          # 在线备份两个持久库（preferences + draft_state）并生成 manifest.json
 memkb restore --from /path/to/manifest.json --confirm   # 崩溃安全恢复两库并推进 USER.md 序号
 memkb purge-pref --pref-id <ID> --confirm       # 彻底清理指定偏好及关联历史/候选/回执并执行维护
@@ -129,17 +164,17 @@ memkb vault-snapshot                            # 显式提交当前 Vault 到�
 
 ---
 
-## 代码结构（扁平单包三层架构）
+## 代码结构
 
 ```text
 memKB/
 ├── bin/memkb                  # 轻量启动入口（支持软链解析真实路径，-I -B 隔离）
-├── scripts/install.sh         # 环境自检与安装/升级包装脚本
+├── scripts/                   # 安装、版本升级与回滚脚本
 ├── assets/
 │   ├── skill/memory-kb/       # 跨 Codex / AGY / DSH 通用 Skill
 │   └── vault/                 # 默认 Vault 资产（INDEX.md、治理看板.base、5 类 _templates/）
-├── memkb/                     # 16 个扁平模块（严禁子包嵌套与 import 副作用）
-│   ├── __init__.py            # __version__ = "1.1.0", SCHEMA_VERSION = 1
+├── memkb/                     # Python 源码
+│   ├── __init__.py            # 程序版本与状态库 schema 版本
 │   ├── __main__.py            # python3 -m memkb 入口
 │   ├── runtime.py             # 配置读写、路径护栏、错误码、目录锁、原子写盘
 │   ├── db.py                  # SQLite WAL/FK/事务/只读子进程快照/在线备份/InvalidSnapshot
@@ -153,9 +188,10 @@ memKB/
 │   ├── ops_doctor.py          # 严格只读诊断与 kit 引用/孤儿资产巡检
 │   ├── ops_recovery.py        # 在线备份、崩溃安全恢复与确认后偏好清理编排
 │   ├── contracts.py           # 10 工具统一 Schema、严格参数校验与分发
+│   ├── usage_stats.py、stats_report.py  # 本机阅读统计与报告
 │   ├── cli.py                 # CLI 参数解析与命令路由
 │   └── mcp_server.py          # 原生 JSON-RPC 2.0 stdio MCP 服务与双域故障隔离
-└── tests/                     # 零污染全隔离自动化测试（unittest，201 项）
+└── tests/                     # 使用独立临时目录运行的 unittest 测试
     ├── run_isolated.py        # 外层隔离运行器（强校验零失败、零错误、零跳过）
     ├── helpers.py             # 临时 HOME/state/vault/bin/Skill/三端夹具
     ├── test_boundaries.py     # AST 依赖规则 B1–B9、零私有耦合、契约与 kit 诊断基线
@@ -165,7 +201,9 @@ memKB/
     ├── test_ops.py            # 工作区、资源交付、安装升级与宿主解析
     ├── test_recovery.py       # 备份、恢复与崩溃中断测试
     ├── test_perf.py           # AT-18 500 篇性能验收
-    └── test_v11.py            # V1.1 模板校验与 kit 复用模板验收
+    ├── test_v11.py            # 模板校验与 kit 复用模板验收
+    ├── test_usage_stats.py、test_stats_report.py  # 阅读统计与报告测试
+    └── test_playbook_tools.py # 外置工具入口测试
 ```
 
 ---
@@ -183,8 +221,14 @@ python3 -I -B tests/run_isolated.py
 
 ---
 
-## 版本与历史
+## 版本记录
 
+- `v1.3.1`：补充升级与回滚脚本及使用指南
+- `v1.3.0`：支持从 `playbook` 笔记发现受控的本机工具入口
+- `1.2.0`：记录本机笔记读取并提供 `memkb stats` 报告
 - `v1.1.0`：模板 `##` 章节动态守门、`50-kits/` 复用模板套件支持、代码仓模块化边界重构（`ops` 拆分、`kb_resources` 抽离、零跨模块私有访问）
 - `v1.0.0-rc.1`：双引擎核心、三端 MCP 接入、备份恢复、偏好彻底清理与全量验收基线
-- 2026-12-21 M2 技术原型归档于分支 `archive/poc-m2-2026-12-21`（标签 `poc-m2-2026-12-21`）
+
+## 许可证
+
+memKB 采用 [MIT 许可证](LICENSE)。

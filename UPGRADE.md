@@ -1,8 +1,8 @@
 # memKB 升级指引（UPGRADE）
 
-本文档说明如何使用发布压缩包（如 `memkb-v1.3.1.tar.gz`）升级本机已安装的 memKB 日常环境，涵盖版本兼容矩阵、原子切换、按需配置、验证与回滚步骤。
+本文档适用于已安装 memKB 的用户。若命令软链指向源码目录，可从新标签检出源码并参考[手动升级步骤](#三手动升级步骤)切换。若已有可信的 `memkb-v1.3.1.tar.gz` 和同名 `.sha256` 校验文件，可使用升级脚本。首次安装请参阅 [README](README.md#快速安装)。
 
-> **核心原则**：保留旧版本目录以便秒级回滚；绝不覆盖用户手动修改过的 `SKILL.md`、Vault 笔记、模板或 `治理看板.base`；升级过程不自动修改 Codex / Antigravity / DeepSeek Harness 宿主配置文件。
+保留旧版本目录，以便回滚时切回原命令入口。升级脚本默认保留已有的 `SKILL.md`。使用 `--sync-skill` 时，脚本会备份并替换与新版不同的 `SKILL.md`，请先确认是否需要保留自定义规则。宿主配置继续由用户手动管理。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 项目 | V1.0 | V1.1 | V1.2 | V1.3 | 升级是否需要迁移 |
 | --- | --- | --- | --- | --- | --- |
-| 软件版本（`memkb.__version__`） | `1.0.0-rc.1` | `1.1.0` | `1.2.0` | `1.3.0` | 仅切换程序目录与软链 |
+| 软件版本（`memkb.__version__`） | `1.0.0`（标签 `v1.0.0-rc.1`） | `1.1.0` | `1.2.0` | `1.3.0` / `1.3.1` | 仅切换程序目录与软链 |
 | Vault 模板版本 | `1.0.0` | `1.1.0` | `1.1.0` | `1.1.0` | 仅 V1.0 需按需 `--upgrade-templates` |
 | `config.json` Schema | `1`（6 键） | `1`（6 键） | `1`（6 键） | `1`（6 键，可选 `tools_root`） | 无需迁移，缺省不写空键 |
 | 衍生索引 `kb-index.sqlite` | `v1` | `v1` | `v1` | `v1` | 无需重建 |
@@ -21,61 +21,71 @@
 
 ---
 
-## 二、一键脚本升级（推荐）
+## 二、使用压缩包升级
 
-使用内置的 `scripts/upgrade.sh` 自动完成 SHA-256 校验、staging 解压、版本导入验证、软链原子切换、Skill 安全备份同步及 `memkb doctor` 只读核验（保留旧版本目录以便秒级回滚）：
+从 [v1.3.1 的 GitHub Release](https://github.com/LaudasMe/memKB/releases/tag/v1.3.1) 下载 `memkb-v1.3.1.tar.gz` 和 `memkb-v1.3.1.tar.gz.sha256`，把它们放在同一目录。`scripts/upgrade.sh` 在校验文件存在时校验 SHA-256，校验文件缺失时会提示并继续。确认校验文件齐全后再运行。脚本把新版解压到临时目录，验证能导入 memKB 后切换软链，并运行 `memkb doctor`。
 
 ```sh
 # 1. 预览升级步骤（不写入任何文件）
 ./scripts/upgrade.sh dist/memkb-v1.3.1.tar.gz --dry-run
 
-# 2. 执行升级（默认不覆盖已定制的 SKILL.md；确认同步请加 --sync-skill）
-./scripts/upgrade.sh dist/memkb-v1.3.1.tar.gz --sync-skill
+# 2. 执行升级，保留现有 SKILL.md
+./scripts/upgrade.sh dist/memkb-v1.3.1.tar.gz
 
-# 可选：同时绑定外置工具根目录（不会自动创建目录）
-./scripts/upgrade.sh dist/memkb-v1.3.1.tar.gz --sync-skill --tools-root /绝对路径/to/memkb-tools
+# 可选：备份并替换 SKILL.md，同时绑定已准备好的外置工具目录
+./scripts/upgrade.sh dist/memkb-v1.3.1.tar.gz --sync-skill --tools-root /absolute/path/to/memkb-tools
 
-# 一键回滚到旧版本（可选附带 --restore-skill 恢复备份的 SKILL.md）
-./scripts/upgrade.sh --rollback v1.1.0 --restore-skill ~/.memkb/backups/SKILL.md.pre-v1.3.1-*.bak
+# 回滚到已保留的旧版本，按需用 --restore-skill 指定本次升级输出的备份文件
+./scripts/upgrade.sh --rollback v1.1.0
 ```
 
 > 升级完成后，请**重启 Codex / Antigravity / DeepSeek Harness 中正在运行的 `memkb mcp` 进程**，使新版本代码与新版 `SKILL.md` 生效。
 
 ---
 
-## 三、手动升级步骤（无脚本时的等效操作）
+## 三、手动升级步骤
 
-以下步骤假设本机采用标准多版本目录 `~/.local/share/memkb/versions/<tag>`，且 `~/.local/bin/memkb` 指向当前生效版本（可通过 `ls -la ~/.local/bin/memkb` 确认）。
+先运行 `ls -l "$HOME/.local/bin/memkb"`，记录旧版 `bin/memkb` 的实际路径以供回滚。以下步骤将 `v1.3.1` 放到 `~/.local/share/memkb/versions/`。选择第 1 步中的一种方式准备新版本，之后继续备份 Skill 和切换入口。
 
-### 1. 校验压缩包
+### 1. 准备新版本
+
+**从 Git 标签检出源码**
+
+```sh
+VER="v1.3.1"
+VERSIONS="$HOME/.local/share/memkb/versions"
+mkdir -p "$VERSIONS"
+git clone --branch "$VER" https://github.com/LaudasMe/memKB.git "$VERSIONS/$VER"
+```
+
+**从压缩包安装**
+
+先验证可信的压缩包与校验文件。校验必须输出 `memkb-v1.3.1.tar.gz: OK` 后才能继续。
 
 ```sh
 cd /path/to/dist
 shasum -a 256 -c memkb-v1.3.1.tar.gz.sha256
 ```
 
-必须输出 `memkb-v1.3.1.tar.gz: OK` 后再继续。
-
-### 2. 解压到新版本目录（保留旧版本）
+确认目标版本目录尚不存在，再解压并检查能否导入 memKB。
 
 ```sh
 VER="v1.3.1"
 VERSIONS="$HOME/.local/share/memkb/versions"
 
 mkdir -p "$VERSIONS"
-rm -rf "$VERSIONS/.${VER}.staging"
-mkdir -p "$VERSIONS/.${VER}.staging"
-tar -xzf "memkb-${VER}.tar.gz" --strip-components=1 -C "$VERSIONS/.${VER}.staging"
-chmod +x "$VERSIONS/.${VER}.staging/bin/memkb" "$VERSIONS/.${VER}.staging/scripts/install.sh"
+STAGING=$(mktemp -d "$VERSIONS/.${VER}.XXXXXX")
+tar -xzf "memkb-${VER}.tar.gz" --strip-components=1 -C "$STAGING"
+chmod +x "$STAGING/bin/memkb" "$STAGING/scripts/install.sh"
 
 # 只读检查新版本可正常导入（Python 3.9+）
-python3 -I -B -c "import sys; sys.path.insert(0, '$VERSIONS/.${VER}.staging'); import memkb; print(memkb.__version__)"
+python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import memkb; print(memkb.__version__)' "$STAGING"
 
 # 确认目标目录尚不存在后原子落位
-mv "$VERSIONS/.${VER}.staging" "$VERSIONS/$VER"
+mv "$STAGING" "$VERSIONS/$VER"
 ```
 
-### 3. 备份并比对现有 Skill
+### 2. 备份并比对现有 Skill
 
 ```sh
 SKILL="$HOME/.agents/skills/memory-kb/SKILL.md"
@@ -89,7 +99,7 @@ mkdir -p "$HOME/.memkb/backups"
 cp -p "$SKILL" "$HOME/.memkb/backups/SKILL.md.pre-${VER}.bak"
 ```
 
-### 4. 原子切换命令入口与 Skill
+### 3. 切换命令入口与 Skill
 
 ```sh
 # 切换命令软链
@@ -102,9 +112,7 @@ chmod 600 "$HOME/.agents/skills/memory-kb/.SKILL.md.${VER}.tmp"
 mv -f "$HOME/.agents/skills/memory-kb/.SKILL.md.${VER}.tmp" "$SKILL"
 ```
 
-> **提示**：如果你本机之前是直接从源码仓软链（例如 `~/.local/bin/memkb -> /path/to/memKB-code/bin/memkb`），也可以直接 `git pull` 更新源码仓，再按第 3–4 步同步 `SKILL.md`。
-
-### 5. 运行只读体检并重启宿主 MCP
+### 4. 运行只读体检并重启宿主 MCP
 
 ```sh
 memkb doctor
@@ -115,11 +123,11 @@ memkb doctor
 - `python.status` / `sqlite.trigram.status`：`ready`
 - `command.status`：`ready`（确认 `ls -la ~/.local/bin/memkb` 指向 `v1.3.1`）
 - `skill.status`：`ready`（若已手工合并定制内容则为 `modified`，属正常）
-- `workspace.status`：`initialized`（`vault_id`、`vault_path` 保持不变）
+- `workspace.status`：`initialized`。确认 `workspace.vault_root` 与 `workspace.config.vault_id` 指向原工作区
 - `vault_templates.status`：`ready`（5 类模板齐备）
 - `kit_assets.status`：`ready`
 - `playbook_tools.status`：`ready`（未配置 `tools_root` 且无工具引用时正常）
-- `databases`：`preferences`、`draft_state`、`kb_index` 均为 `ready`；`usage_stats` 在首次符合资格的 `kb_read` 前为 `not_started`
+- `databases`：检查偏好库、草稿状态库和已建立的知识索引；`usage_stats` 在首批符合资格的 `kb_read` 前可为 `not_started`
 
 最后，**重启 Codex / Antigravity / DeepSeek Harness 中正在运行的 `memkb mcp` 进程**（新开会话或重启宿主），使新版本代码与新版 `SKILL.md` 生效。
 
@@ -132,8 +140,8 @@ memkb doctor
 若当前 `config.json` 中 `template_version` 仍为 `1.0.0`，可在新版本目录中先预览再升级未改动的原始模板资产：
 
 ```sh
-"$HOME/.local/share/memkb/versions/v1.3.0/scripts/install.sh" --dry-run --upgrade-templates
-"$HOME/.local/share/memkb/versions/v1.3.0/scripts/install.sh" --upgrade-templates
+"$HOME/.local/share/memkb/versions/v1.3.1/scripts/install.sh" --dry-run --upgrade-templates
+"$HOME/.local/share/memkb/versions/v1.3.1/scripts/install.sh" --upgrade-templates
 ```
 
 仅字节未改动的 V1.0 原始发布资产会被备份后替换；你手动改过的文件会被保留并生成参考副本。
@@ -165,12 +173,13 @@ memkb doctor
 
 ## 五、回滚步骤
 
-所有持久化数据库 schema 与 Vault 笔记格式在 V1.1 ~ V1.3 之间保持完全兼容，回滚仅需切回命令软链与备份的 Skill，然后重启宿主 MCP：
+将命令软链切回升级前记录的入口。若升级时同步过 Skill，请用升级输出中的备份文件恢复，然后重启宿主 MCP。
 
 ```sh
-PREV="v1.1.0"   # 替换为升级前保留的版本目录名
-ln -sfn "$HOME/.local/share/memkb/versions/$PREV/bin/memkb" "$HOME/.local/bin/memkb"
-cp -p "$HOME/.memkb/backups/SKILL.md.pre-v1.3.0.bak" "$HOME/.agents/skills/memory-kb/SKILL.md"
+PREV_BIN="/absolute/path/to/previous/bin/memkb"  # 替换为升级前记录的路径
+ln -sfn "$PREV_BIN" "$HOME/.local/bin/memkb"
+# 如需恢复 Skill，替换为升级时生成的备份文件路径
+# cp -p /absolute/path/to/SKILL.md.backup "$HOME/.agents/skills/memory-kb/SKILL.md"
 memkb doctor
 ```
 
