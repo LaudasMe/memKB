@@ -189,6 +189,7 @@ verify_checksum "$TARBALL_ABS"
 # command to decide which Vault resources can be delivered.
 python3 -I -B - "$TARBALL_ABS" "$VER" "$DRY_RUN" "$SYNC_SKILL" "$TOOLS_ROOT" "$ADOPT" <<'PY'
 import json
+import os
 import shutil
 import sys
 import tarfile
@@ -239,6 +240,9 @@ def install(staging):
             parent = parent / part
             ops.check_real_directory(parent)
         if target.exists():
+            command = target / "bin/memkb"
+            if not os.access(command, os.X_OK):
+                raise ValueError(f"Restore the missing or non-executable release command: {command}")
             # Never silently combine different packages published under the same name.
             for item in staging.rglob("*"):
                 relative = item.relative_to(staging)

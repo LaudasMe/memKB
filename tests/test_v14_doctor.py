@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+import textwrap
 from contextlib import ExitStack
 
 from helpers import REPO, isolated_workspace, snapshot_paths
@@ -169,3 +170,14 @@ class DoctorV14Tests(unittest.TestCase):
         report = self.diagnose()
         for key in ("workspace", "vault", "vault_templates", "kit_assets", "playbook_tools"):
             self.assertEqual("missing", report[key]["status"])
+
+    def test_quoted_keys_and_indentless_views_keep_precise_diagnostics(self):
+        quoted = self.original.replace("filters:", '"filters" :').replace("views:", "'views' :")
+        header, views = quoted.split("'views' :\n")
+        compact = header + "'views' :\n" + textwrap.dedent(views)
+        for board in (quoted, compact):
+            with self.subTest(first_view=board.splitlines()[2]):
+                self.board.write_text(board)
+                self.assertEqual("ready", self.diagnose()["vault"]["status"])
+                self.board.write_text(board.replace("name: 案例库", "name: 个人"))
+                self.assertIn("缺少视图 案例库", self.diagnose()["vault"]["old_skeleton"]["治理看板.base"])

@@ -332,10 +332,10 @@ def draft_lock(paths, *, allow_restore=False):
 
 
 def _check_database(paths):
-    exists = _private_file(paths.state_root, DRAFT_DATABASE)
-    for suffix in ("-wal", "-shm", "-journal"):
-        _private_file(paths.state_root, DRAFT_DATABASE + suffix)
-    return exists
+    files = db.database_files(paths.state_root, DRAFT_DATABASE, require_private=True)
+    if files[""] is None and any(info is not None for info in files.values()):
+        raise MemKBError("KB_DEGRADED", "Restore the missing draft database with its companion files")
+    return files[""] is not None
 
 
 def _missing_directory_error(missing):
@@ -365,7 +365,9 @@ def _stored_response(row):
                     or not isinstance(data.get("indexed"), bool) or not isinstance(data.get("rel_path"), str)
                     or not data["rel_path"] or data["indexed"] != row["indexed"]):
                 raise ValueError
-        elif row["write_state"] == "PENDING_WRITE" and data:
+        elif row["write_state"] != "PENDING_WRITE" or row["indexed"] != 0:
+            raise ValueError
+        elif data:
             staging = data["staging"]
             identity = staging["identity"]
             if (not _STAGING_NAME.fullmatch(staging["name"]) or not isinstance(identity, list)
@@ -382,19 +384,19 @@ def check_missing_directories(paths, missing_directories, *, state_lock=None):
     if not missing_directories:
         return
     try:
+        if not _check_database(paths):
+            return
         result = db.read_snapshot(
             paths.state_root, DRAFT_DATABASE,
             (("PRAGMA quick_check", ()), ("SELECT * FROM draft_idempotency WHERE write_state != 'WRITTEN'", ())),
             state_lock=state_lock, require_private=True,
         )
         if result is None:
-            return
+            raise MemKBError("KB_DEGRADED", "Draft database disappeared during repair preflight")
         integrity, rows = result
         if integrity != [{"quick_check": "ok"}]:
             raise sqlite3.DatabaseError("Draft integrity check failed")
         for row in rows:
-            if row["write_state"] != "PENDING_WRITE":
-                raise MemKBError("KB_DEGRADED", "Unknown draft request state")
             # Before _save_staging there can be no published link. After it,
             # even a single remaining link can be an editor-replaced original.
             if _stored_response(row):

@@ -209,7 +209,9 @@ def _scan_directory(paths, vault_fd, directory, notes, directory_stamps, *, stab
     relative = _relative_to_vault(paths, physical)
     if relative != directory:
         if len(directory.parts) == 1:
-            return True  # A top-level alias is covered through its own path.
+            # Other scan roots may cover the target, but this required
+            # directory itself was not scanned. Recovery needs a complete Vault.
+            return False
         raise MemKBError("VAULT_UNAVAILABLE", f"Directory changed during scan: {directory}")
     with ExitStack() as stack:
         try:

@@ -246,3 +246,75 @@ class DraftRecovery(unittest.TestCase):
         directory.rename(ws.root / "moved")
         execute(ws, ws.entry, "init", error="KB_DEGRADED")
         self.assertFalse(directory.exists())
+
+    def test_mode_07_directory_alias_cannot_hide_published_draft(self):
+        ws = self.ws
+        args = case("alias")
+        row = self.interrupt(args, "published")
+        directory = ws.vault / "60-cases"
+        path = (ws.vault / row["initial_rel_path"]).rename(directory / "edited.md")
+        replacement = directory / "new"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+        archive = directory.rename(ws.vault / "archive")
+        directory.symlink_to(archive, target_is_directory=True)
+        for changed in (False, True):
+            if changed:
+                self.template.write_text(self.template.read_text() + "\n## 新要求\n")
+            result = write(ws, args, error="VAULT_UNAVAILABLE")
+            self.assertIn("60-cases", result)
+            self.assertNotIn("retry_with_new_request_id", result)
+            self.assertEqual([row], rows(ws))
+            self.assertEqual([], list((ws.vault / "00-inbox").glob("*.md")))
+        directory.unlink()
+        archive.rename(directory)
+        self.assertEqual("60-cases/edited.md", write(ws, args)["rel_path"])
+
+    def test_mode_07_orphan_database_files_are_not_a_fresh_workspace(self):
+        ws = self.ws
+        args = case("orphan")
+        row = self.interrupt(args, "published")
+        folder = ws.vault / "60-cases"
+        hidden = folder.rename(ws.root / "original")
+        database = ws.state / "draft_state.sqlite"
+        retained = database.rename(ws.root / "saved-database")
+        for suffix in ("-wal", "-shm", "-journal"):
+            companion = ws.state / (database.name + suffix)
+            companion.write_bytes(b"unavailable recovery evidence")
+            before = snapshot_paths(ws.state, ws.vault)
+            execute(ws, ws.entry, "init", error="KB_DEGRADED")
+            write(ws, args, error="KB_DEGRADED")
+            self.assertNotIn("retry_with_new_request_id", write(ws, dict(args, body_md="bad"), error="KB_DEGRADED"))
+            self.assertEqual(before, snapshot_paths(ws.state, ws.vault))
+            companion.unlink()
+        retained.rename(database)
+        hidden.rename(folder)
+        self.assertEqual(row["note_id"], write(ws, args)["note_id"])
+
+    def test_case_06_reused_release_must_be_executable(self):
+        ws = self.ws
+        upgrade = [REPO / "scripts/upgrade.sh", build_package(ws.root)]
+        execute(ws, *upgrade)
+        command = ws.entry.resolve()
+        command.chmod(0o644)
+        index = ws.vault / "INDEX.md"
+        index.unlink()
+        before = snapshot_paths(ws.state, ws.vault, ws.entry, ws.skill)
+        for options in (["--dry-run"], []):
+            message = execute(ws, *upgrade, *options, error="UPGRADE_ERROR")
+            self.assertIn(str(command), message)
+            self.assertEqual(before, snapshot_paths(ws.state, ws.vault, ws.entry, ws.skill))
+        command.chmod(0o755)
+        execute(ws, *upgrade)
+        self.assertTrue(index.is_file())
+
+    def test_mode_07_pending_cannot_claim_an_indexed_receipt(self):
+        ws = self.ws
+        args = case("contradiction")
+        self.interrupt(args, "reserved")
+        with closing(sqlite3.connect(ws.state / "draft_state.sqlite")) as conn, conn:
+            conn.execute("UPDATE draft_idempotency SET indexed=1")
+        (ws.vault / "10-research").rename(ws.root / "moved")
+        execute(ws, ws.entry, "init", error="KB_DEGRADED")
+        self.assertFalse((ws.vault / "10-research").exists())
+        write(ws, args, error="KB_DEGRADED")
